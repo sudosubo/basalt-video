@@ -404,7 +404,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
     import numpy as np
     from safetensors.numpy import save_file
 
-    total, _, _, n_txt, modality, coords, spans = _build_layout_arrays(int(args.batch), int(args.seq_len))
+    total, _, _, n_txt, modality, coords, spans = _build_layout_arrays(int(args.batch), int(args.seq_len), t_lat=int(args.t_lat), h_lat=int(args.h_lat), w_lat=int(args.w_lat), fps=float(args.fps))
     text_enc = Path(args.text_encoder) if args.text_encoder else None
     if text_enc is not None and text_enc.exists():
         if text_enc.is_file() and text_enc.suffix == ".safetensors":
