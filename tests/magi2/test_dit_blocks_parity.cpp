@@ -449,7 +449,7 @@ bool run_block_parity_cli(const std::string& pack_path, int layer_idx,
         return false;
     }
     DitWorkspace ws;
-    if (!ws.init(n_tokens, 2048, &err)) {
+    if (!ws.init(n_tokens, 512, &err)) {
         std::fprintf(stderr, "DitWorkspace init failed: %s\n", err.c_str());
         return false;
     }
