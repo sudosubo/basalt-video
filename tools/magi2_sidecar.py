@@ -74,15 +74,17 @@ def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int =
         coords[base : base + v_len, 4:] = np.array(
             [t_lat, h_lat, w_lat, t_lat, h_lat, w_lat], dtype=np.float32
         )
-        # 1D audio positions aligned with clip span
+        # 1D audio positions aligned with clip span (sz=rf=1 keeps spatial ctr=0)
         idx_a = np.arange(s_aud, dtype=np.float32)
         a_off = base + s_vid
         coords[a_off : a_off + s_aud, 0] = idx_a
         coords[a_off : a_off + s_aud, 1] = idx_a * (float(t_lat) / max(1.0, float(s_aud)))
-        # Text positions
+        coords[a_off : a_off + s_aud, 4:] = 1.0
+        # Text positions (sz=rf=1 keeps spatial ctr=0)
         t_off = base + s_vid + s_aud
         idx_t = np.arange(n_txt, dtype=np.float32)
         coords[t_off : t_off + n_txt, 0] = idx_t
+        coords[t_off : t_off + n_txt, 4:] = 1.0
         spans.extend([base, base + valid, base + seq_len])
     return total, s_vid, s_aud, n_txt, modality, coords, np.asarray(spans, dtype=np.int32)
 
@@ -282,7 +284,7 @@ def _encode_w4a8_qwen35(args: argparse.Namespace, total: int, n_txt: int, modali
                 out = layer(
                     hidden,
                     position_embeddings=pos_emb,
-                    attention_mask=attn_mask if cfg.layer_types[li] == "full_attention" else None,
+                    attention_mask=None,
                     position_ids=pos_ids,
                 )
                 hidden = out[0] if isinstance(out, tuple) else out
