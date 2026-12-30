@@ -569,7 +569,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_linear_types_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_linear_types_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen35_linear_types_test COMMAND qwen35_linear_types_test)
-  if(BASALT_MODEL_QWEN35MOE)
+  if(BASALT_MODEL_MAGI2)
+include(src/models/magi2/magi2.cmake)
+endif()
+
+if(BASALT_MODEL_QWEN35MOE)
     # a qwen35moe pack's routed experts: the per-pair INT8 kernels against the grouped FP4 products and a host reference (a pack:
     # argument; skipped without)
     add_executable(qwen35_moe_parity_test tests/models/qwen35/moe_parity_test.cpp)
