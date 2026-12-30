@@ -2,9 +2,17 @@
 
 add_library(basalt_streaming STATIC
     src/streaming/cyclic_streamer.cpp
+    src/streaming/tier_planner.cpp
 )
 target_include_directories(basalt_streaming PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(basalt_streaming PUBLIC platform warnings ${_gpu_runtime_target})
+
+
+add_library(basalt_diffusion STATIC
+    src/diffusion/lora_manager.cpp
+)
+target_include_directories(basalt_diffusion PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(basalt_diffusion PUBLIC core platform cublas_library warnings ${_gpu_runtime_target})
 
 add_library(magi2_kernels STATIC
     src/models/magi2/mhl_moe.cu
@@ -24,6 +32,7 @@ target_include_directories(model_magi2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${
 target_link_libraries(model_magi2 PUBLIC
     model
     basalt_streaming
+    basalt_diffusion
     magi2_kernels
     prefill_fp4
     kernels
@@ -60,4 +69,11 @@ if(BUILD_TESTING)
     target_include_directories(test_dit_blocks_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
     target_link_libraries(test_dit_blocks_parity PRIVATE model_magi2 basalt_streaming model_file platform ${_gpu_runtime_target})
     basalt_gpu_test(NAME magi2_dit_ops_parity COMMAND test_dit_blocks_parity)
+
+    add_executable(test_lora_tier_parity
+        tests/magi2/test_lora_tier_parity.cpp
+    )
+    target_include_directories(test_lora_tier_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+    target_link_libraries(test_lora_tier_parity PRIVATE basalt_diffusion basalt_streaming model_magi2 platform ${_gpu_runtime_target})
+    basalt_gpu_test(NAME magi2_lora_tier_parity COMMAND test_lora_tier_parity)
 endif()
