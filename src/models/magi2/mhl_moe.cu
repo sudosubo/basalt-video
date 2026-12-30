@@ -382,7 +382,7 @@ bool MhlMoeRunner::run_head(int head_idx, int n_tokens, const float* d_x, const 
 bool MhlMoeRunner::run_layer(int n_tokens, const float* d_x, const float* d_router_w_all,
                              const float* d_router_bias_all, basalt::streaming::CyclicStreamer& streamer,
                              size_t chunk_base, float* d_out, void* stream, std::string& err,
-                             double* out_compute_ms) {
+                             double* out_compute_ms, int next_layer_chunk_base) {
     if (!impl_->initialized) {
         err = "MhlMoeRunner::run_layer: not initialized";
         return false;
@@ -400,6 +400,13 @@ bool MhlMoeRunner::run_layer(int n_tokens, const float* d_x, const float* d_rout
             if (!streamer.prefetch(chunk_base + static_cast<size_t>(h + 1), err)) return false;
         }
         const uint8_t* head_ptr = streamer.acquire(chunk_base + static_cast<size_t>(h), stream, err);
+        if (head_ptr && h + 1 == H && next_layer_chunk_base >= 0) {
+            // Overlap Layer L+1 Head 0 NVMe read (slot 0) with Head 15 GPU compute + merge + L+1 Attention.
+            if (!streamer.prefetch(static_cast<size_t>(next_layer_chunk_base), err)) {
+                if (ev0) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); }
+                return false;
+            }
+        }
         if (!head_ptr) {
             if (ev0) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); }
             return false;

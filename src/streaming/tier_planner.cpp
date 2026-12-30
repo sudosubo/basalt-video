@@ -97,7 +97,7 @@ TierPlan plan_magi2_tiers(const TierPlanRequest& req) {
     const int host_moe_non = req.num_moe_layers - p.vram_pinned_moe_non_expert_count;
     p.ram_pinned_non_expert_bytes = static_cast<size_t>(host_dense) * req.dense_layer_bytes +
                                     static_cast<size_t>(host_moe_non) * req.moe_non_expert_bytes;
-    p.ram_host_staging_ring_bytes = (req.num_moe_layers > 0) ? (2ULL * req.moe_head_bytes) : 0;
+    p.ram_host_staging_ring_bytes = (req.num_moe_layers > 0) ? (8ULL * req.moe_head_bytes) : 0;
 
     p.total_moe_heads = req.num_moe_layers * req.heads_per_moe_layer;
     const size_t ram_budget_bytes = static_cast<size_t>(p.ram_budget_gib * static_cast<double>(kGiB));

@@ -153,6 +153,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* d_layer_blob, const MoeLayerOff
                    basalt::streaming::CyclicStreamer& streamer, int head_slot_base,
                    DitWorkspace& ws, int n_tokens, const int mod_sizes[3],
                    const ClipSpan* d_spans, int n_clips, int max_clip_len, int single_valid_tokens,
-                   const LoraDeltaFn* lora_fn, void* stream, std::string* err);
+                   const LoraDeltaFn* lora_fn, void* stream, std::string* err,
+                   int next_layer_head0 = -1);
 
 }  // namespace basalt::models::magi2

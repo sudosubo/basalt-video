@@ -147,16 +147,18 @@ bool append_nvfp4_slices(std::ifstream& f, uint64_t section_off, const DenseInde
 
 void product_w4a8(const void* w, const float* d_w_scale, int64_t rows, int64_t K,
                   const float* d_x_f32, int64_t tokens, float* d_dst, int64_t ld, bool add,
-                  DitWorkspace& ws, void* stream) {
+                  DitWorkspace& ws, void* stream, bool two_term_only = false) {
     basalt::prefill::fp4_dense::quantize(d_x_f32, tokens, K, K, ws.d_fp4_act, ws.d_fp4_gs, stream);
     basalt::prefill::fp4_dense::product(w, d_w_scale, rows, K, ws.d_fp4_act, ws.d_fp4_gs, tokens, d_dst, ld, add, stream);
     nvfp4_residual_f32(d_x_f32, ws.d_fp4_act, ws.d_fp4_gs, static_cast<int>(tokens), static_cast<int>(K),
                        ws.d_res_f32, stream);
     basalt::prefill::fp4_dense::quantize(ws.d_res_f32, tokens, K, K, ws.d_fp4_act, ws.d_fp4_gs, stream);
     basalt::prefill::fp4_dense::product(w, d_w_scale, rows, K, ws.d_fp4_act, ws.d_fp4_gs, tokens, d_dst, ld, true, stream);
-    nvfp4_residual_f32(ws.d_res_f32, ws.d_fp4_act, ws.d_fp4_gs, static_cast<int>(tokens), static_cast<int>(K), ws.d_res_f32, stream);
-    basalt::prefill::fp4_dense::quantize(ws.d_res_f32, tokens, K, K, ws.d_fp4_act, ws.d_fp4_gs, stream);
-    basalt::prefill::fp4_dense::product(w, d_w_scale, rows, K, ws.d_fp4_act, ws.d_fp4_gs, tokens, d_dst, ld, true, stream);
+    if (!two_term_only) {
+        nvfp4_residual_f32(ws.d_res_f32, ws.d_fp4_act, ws.d_fp4_gs, static_cast<int>(tokens), static_cast<int>(K), ws.d_res_f32, stream);
+        basalt::prefill::fp4_dense::quantize(ws.d_res_f32, tokens, K, K, ws.d_fp4_act, ws.d_fp4_gs, stream);
+        basalt::prefill::fp4_dense::product(w, d_w_scale, rows, K, ws.d_fp4_act, ws.d_fp4_gs, tokens, d_dst, ld, true, stream);
+    }
 }
 
 template <typename T>
@@ -620,7 +622,8 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
                    basalt::streaming::CyclicStreamer& streamer, int head_slot_base,
                    DitWorkspace& ws, int n_tokens, const int mod_sizes[3],
                    const ClipSpan* d_spans, int n_clips, int max_clip_len, int single_valid_tokens,
-                   const LoraDeltaFn* lora_fn, void* stream, std::string* err) {
+                   const LoraDeltaFn* lora_fn, void* stream, std::string* err,
+                   int next_layer_head0) {
     const float* d_scales = ptr_at<float>(blob, off.scales_off);
 
     // 1. Attention mHC pre -> Attention (with optional LoRA on qkv/proj) -> Attention mHC post
@@ -672,7 +675,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
 
             // shared expert (+ optional LoRA)
             product_w4a8(w_sgu, &d_scales[4], 2 * kMoeExpertFf, kHiddenSize, d_xnorm, len,
-                         d_chunk_a, 2 * kMoeExpertFf, false, ws, stream);
+                         d_chunk_a, 2 * kMoeExpertFf, false, ws, stream, true);
             if (lora_fn && *lora_fn) {
                 f32_to_bf16(d_xnorm, len * kHiddenSize, ws.d_chunk_bf16, stream);
                 if (!(*lora_fn)(layer_idx, 2, ws.d_chunk_bf16, len, 2 * kMoeExpertFf, kHiddenSize, d_chunk_a, err)) {
@@ -680,7 +683,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
                 }
             }
             swiglu7_f32(d_chunk_a, len, kMoeExpertFf, d_sw, stream);
-            product_w4a8(w_sdn, &d_scales[5], kHiddenSize, kMoeExpertFf, d_sw, len, d_ss_acc, kHiddenSize, false, ws, stream);
+            product_w4a8(w_sdn, &d_scales[5], kHiddenSize, kMoeExpertFf, d_sw, len, d_ss_acc, kHiddenSize, false, ws, stream, true);
             if (lora_fn && *lora_fn) {
                 f32_to_bf16(d_sw, len * kMoeExpertFf, ws.d_chunk_bf16, stream);
                 if (!(*lora_fn)(layer_idx, 3, ws.d_chunk_bf16, len, kHiddenSize, kMoeExpertFf, d_ss_acc, err)) {
@@ -689,9 +692,9 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
             }
 
             // modality-specific expert (accumulated into d_ss_acc)
-            product_w4a8(w_mgu, &d_scales[6], 2 * kMoeExpertFf, kHiddenSize, d_xnorm, len, d_chunk_a, 2 * kMoeExpertFf, false, ws, stream);
+            product_w4a8(w_mgu, &d_scales[6], 2 * kMoeExpertFf, kHiddenSize, d_xnorm, len, d_chunk_a, 2 * kMoeExpertFf, false, ws, stream, true);
             swiglu7_f32(d_chunk_a, len, kMoeExpertFf, d_sw, stream);
-            product_w4a8(w_mdn, &d_scales[7], kHiddenSize, kMoeExpertFf, d_sw, len, d_ss_acc, kHiddenSize, true, ws, stream);
+            product_w4a8(w_mdn, &d_scales[7], kHiddenSize, kMoeExpertFf, d_sw, len, d_ss_acc, kHiddenSize, true, ws, stream, true);
             f32_to_bf16(d_ss_acc, len * kHiddenSize,
                         ws.d_shared_spec + static_cast<size_t>(cur) * kHiddenSize, stream);
         }
@@ -704,9 +707,20 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
     std::string moe_err;
     if (!moe_runner.run_layer(n_tokens, ws.d_x_split, d_router_w, d_router_b,
                               streamer, static_cast<size_t>(head_slot_base), ws.d_moe_out,
-                              stream, moe_err)) {
+                              stream, moe_err, nullptr, next_layer_head0)) {
         if (err) *err = moe_err;
         return false;
+    }
+    if (next_layer_head0 >= 0) {
+        // With decoupled 4-slot host staging + in_use VRAM lock, stage next layer Head 1 and Head 2 into host RAM
+        // in parallel with Pass 2 (merge_linear) and Layer L+1 Attention + Pass 1.
+        std::string pf_err;
+        for (int off_h = 1; off_h <= 3; ++off_h) {
+            if (!streamer.prefetch(static_cast<size_t>(next_layer_head0 + off_h), pf_err)) {
+                if (err) *err = pf_err;
+                return false;
+            }
+        }
     }
 
     // Pass 2: merge_linear(d_moe_out FP32) + d_shared_spec -> d_branch_out
@@ -715,7 +729,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
     for (int off_tok = 0; off_tok < n_tokens; off_tok += ws.chunk_tokens()) {
         const int len = std::min(ws.chunk_tokens(), n_tokens - off_tok);
         product_w4a8(w_merge, &d_scales[3], kHiddenSize, kSplitMergeSize,
-                     ws.d_moe_out + static_cast<size_t>(off_tok) * kSplitMergeSize, len, d_routed, kHiddenSize, false, ws, stream);
+                     ws.d_moe_out + static_cast<size_t>(off_tok) * kSplitMergeSize, len, d_routed, kHiddenSize, false, ws, stream, true);
         bf16_to_f32(ws.d_shared_spec + static_cast<size_t>(off_tok) * kHiddenSize,
                     len * kHiddenSize, d_ss_f32, stream);
         add_f32_to_bf16(d_routed, d_ss_f32, len * kHiddenSize,

@@ -44,7 +44,7 @@ public:
     /// Stream all 16 heads of one layer via CyclicStreamer (double-buffered prefetch/acquire/release).
     bool run_layer(int n_tokens, const float* d_x, const float* d_router_w_all, const float* d_router_bias_all,
                    basalt::streaming::CyclicStreamer& streamer, size_t chunk_base, float* d_out, void* stream,
-                   std::string& err, double* out_compute_ms = nullptr);
+                   std::string& err, double* out_compute_ms = nullptr, int next_layer_chunk_base = -1);
 
 private:
     struct Impl;

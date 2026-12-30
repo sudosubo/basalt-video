@@ -527,21 +527,46 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
         for (const auto& sp : cond.spans) max_clip_len = std::max(max_clip_len, sp.end - sp.start);
     }
 
-    int ring_idx = 0;
+    std::vector<int> layer_ring_slot(kNumLayers, -1);
+    int next_ring = 0;
+    for (int l = 0; l < kNumLayers; ++l) {
+        if (!layers_[static_cast<size_t>(l)].d_pinned) {
+            layer_ring_slot[static_cast<size_t>(l)] = (next_ring++) & 1;
+        }
+    }
+    auto enqueue_nonexp = [&](int idx) {
+        const int slot = layer_ring_slot[static_cast<size_t>(idx)];
+        if (slot < 0) return;
+        const auto& lslot = layers_[static_cast<size_t>(idx)];
+        cudaStreamWaitEvent(hs, static_cast<cudaEvent_t>(ev_comp_done_[slot]), 0);
+        cudaMemcpyAsync(d_nonexp_ring_[slot], lslot.h_pinned, lslot.blob_bytes, cudaMemcpyHostToDevice, hs);
+        cudaEventRecord(static_cast<cudaEvent_t>(ev_h2d_done_[slot]), hs);
+    };
+    for (int l = 0; l < kNumLayers; ++l) {
+        if (layer_ring_slot[static_cast<size_t>(l)] >= 0) { enqueue_nonexp(l); break; }
+    }
+
     const auto* lora_ptr = lora_.loaded() ? &lora_hook_ : nullptr;
     for (int l = 0; l < kNumLayers; ++l) {
         const auto& ls = layers_[static_cast<size_t>(l)];
+        const int cur_slot = layer_ring_slot[static_cast<size_t>(l)];
         const uint8_t* d_blob = ls.d_pinned;
-        int cur_slot = -1;
-        if (!d_blob) {
-            cur_slot = ring_idx & 1;
-            ring_idx++;
-            cudaStreamWaitEvent(hs, static_cast<cudaEvent_t>(ev_comp_done_[cur_slot]), 0);
-            cudaMemcpyAsync(d_nonexp_ring_[cur_slot], ls.h_pinned, ls.blob_bytes, cudaMemcpyHostToDevice, hs);
-            cudaEventRecord(static_cast<cudaEvent_t>(ev_h2d_done_[cur_slot]), hs);
+        if (cur_slot >= 0) {
             cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(ev_h2d_done_[cur_slot]), 0);
             d_blob = d_nonexp_ring_[cur_slot];
         }
+        // Overlap next unpinned non-expert H2D on h2d_stream while layer l runs on compute_stream
+        for (int ln = l + 1; ln < kNumLayers; ++ln) {
+            if (layer_ring_slot[static_cast<size_t>(ln)] >= 0) {
+                if (layer_ring_slot[static_cast<size_t>(ln)] != cur_slot) enqueue_nonexp(ln);
+                break;
+            }
+        }
+        // Overlap first MoE layer Head 0 NVMe prefetch during Dense L1
+        if (l == 1 && kNumLayers > 2 && moe_head_base_[2] >= 0) {
+            if (!streamer_.prefetch(static_cast<size_t>(moe_head_base_[2]), *err)) return false;
+        }
+
         const auto tl0 = basalt::platform::now_us();
         if (ls.is_dense) {
             if (!run_dense_layer(d_blob, ls.dense_off, blas_, ws_, S, mod_sizes, d_sp, n_clips,
@@ -551,10 +576,13 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
             cudaStreamSynchronize(cs);
             m.dense_ms += static_cast<double>(basalt::platform::now_us() - tl0) * 1e-3;
         } else {
+            const int next_head0 = (l + 1 < kNumLayers && !layers_[static_cast<size_t>(l + 1)].is_dense)
+                                       ? moe_head_base_[static_cast<size_t>(l + 1)]
+                                       : -1;
             streamer_.reset_stats();
             if (!run_moe_layer(l, d_blob, ls.moe_off, blas_, moe_runner_, streamer_, moe_head_base_[l],
                                ws_, S, mod_sizes, d_sp, n_clips, max_clip_len, cond.valid_tokens,
-                               lora_ptr, cs, err)) {
+                               lora_ptr, cs, err, next_head0)) {
                 return false;
             }
             cudaStreamSynchronize(cs);

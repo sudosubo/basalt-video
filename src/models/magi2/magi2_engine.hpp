@@ -27,7 +27,7 @@ struct Magi2EngineConfig {
     int batch_size = 1;
     bool bench_40layer_cyclic = false;
     bool profile = false;
-    int io_workers = 8;
+    int io_workers = 12;
 };
 
 struct Magi2Conditioning {
