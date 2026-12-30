@@ -19,3 +19,14 @@ tools/convert/libfp4q_cuda.so
 tools/convert/fp4q_cuda.dll
 tools/convert/fp4q_cuda.exp
 tools/convert/fp4q_cuda.lib
+
+# Model weights, packs, caches, and scratch artifacts (never commit)
+*.safetensors
+*.basalt
+*.pth
+*.pyt
+*.bin
+*.gguf
+.cache/
+*.tmp
+*.partial
