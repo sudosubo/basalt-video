@@ -58,13 +58,13 @@ __global__ void __launch_bounds__(256) rms_norm_bf16_kernel(
 }
 
 __global__ void __launch_bounds__(256) fourier_rope_kernel(
-    const float* __restrict__ coords, int n_tokens, int head_dim, bool multimodal, float* __restrict__ rope) {
+    const float* __restrict__ coords, int n_tokens, int rope_dim, bool multimodal, float* __restrict__ rope) {
     const int s = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
     if (s >= n_tokens) return;
     const int stride = multimodal ? 10 : 9;
     const float* c = coords + static_cast<size_t>(s) * stride;
     const int first = multimodal ? 1 : 0;
-    const int num_bands = head_dim / 8; // 16 for head_dim=128
+    const int num_bands = rope_dim / 8; // 12 for rope_dim=96
     const int axes = multimodal ? 4 : 3;
     const int half = axes * num_bands;  // 64
 
@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(256) fourier_rope_kernel(
 __global__ void __launch_bounds__(128) qkv_norm_rope_scatter_kernel(
     const float* __restrict__ qkv_mod, const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
     const float* __restrict__ rope, const int32_t* __restrict__ perm,
-    int n_tokens, int n_hq, int n_hkv, int head_dim, int num_mod, int s0, int s1, float eps,
+    int n_tokens, int n_hq, int n_hkv, int head_dim, int rope_dim, int num_mod, int s0, int s1, float eps,
     uint16_t* __restrict__ q_seq, uint16_t* __restrict__ k_seq, uint16_t* __restrict__ v_seq) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= n_tokens) return;
@@ -113,10 +113,10 @@ __global__ void __launch_bounds__(128) qkv_norm_rope_scatter_kernel(
 
     const float qw = q_norm_w[static_cast<size_t>(m) * head_dim + d];
     const float kw = k_norm_w[static_cast<size_t>(m) * head_dim + d];
-    const int half = head_dim / 2; // 64
-    const float* rp = rope + static_cast<size_t>(seq) * head_dim;
-    const float sin_v = (d < half) ? rp[d] : rp[d - half];
-    const float cos_v = (d < half) ? rp[half + d] : rp[d];
+    const int half = rope_dim / 2; // 48 for rope_dim=96; d >= rope_dim stays unrotated
+    const float* rp = rope + static_cast<size_t>(seq) * rope_dim;
+    const float sin_v = (d < half) ? rp[d] : ((d < rope_dim) ? rp[d - half] : 0.0f);
+    const float cos_v = (d < half) ? rp[half + d] : ((d < rope_dim) ? rp[d] : 1.0f);
 
     __shared__ float s_buf[128];
     __shared__ float s_red[4];
@@ -134,9 +134,12 @@ __global__ void __launch_bounds__(128) qkv_norm_rope_scatter_kernel(
         __syncthreads();
         s_buf[d] = x * inv * w_d;
         __syncthreads();
-        const float y = (d < half)
-            ? (s_buf[d] * cos_v - s_buf[d + half] * sin_v)
-            : (s_buf[d] * cos_v + s_buf[d - half] * sin_v);
+        float y = s_buf[d];
+        if (d < half) {
+            y = s_buf[d] * cos_v - s_buf[d + half] * sin_v;
+        } else if (d < rope_dim) {
+            y = s_buf[d] * cos_v + s_buf[d - half] * sin_v;
+        }
         dst[d] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
         __syncthreads();
     };
@@ -279,16 +282,16 @@ void rms_norm_unscaled_bf16_to_f32(const uint16_t* d_x, int n_tokens, int dim, f
     rms_norm_bf16_to_f32(d_x, nullptr, n_tokens, dim, 1, n_tokens, 0, 0, eps, d_out_f32, stream);
 }
 
-void compute_fourier_rope(const float* d_coords, int n_tokens, int head_dim, bool multimodal,
+void compute_fourier_rope(const float* d_coords, int n_tokens, int rope_dim, bool multimodal,
                           float* d_rope_f32, void* stream) {
     if (n_tokens <= 0) return;
     fourier_rope_kernel<<<static_cast<unsigned>((n_tokens + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        d_coords, n_tokens, head_dim, multimodal, d_rope_f32);
+        d_coords, n_tokens, rope_dim, multimodal, d_rope_f32);
 }
 
 void qkv_norm_rope_scatter(const float* d_qkv_mod_f32, const float* d_q_norm_w, const float* d_k_norm_w,
                            const float* d_rope_f32, const int32_t* d_perm,
-                           int n_tokens, int n_hq, int n_hkv, int head_dim,
+                           int n_tokens, int n_hq, int n_hkv, int head_dim, int rope_dim,
                            int num_modality, int s0, int s1, int, float eps,
                            uint16_t* d_q_seq_bf16, uint16_t* d_k_seq_bf16, uint16_t* d_v_seq_bf16,
                            void* stream) {
@@ -296,7 +299,7 @@ void qkv_norm_rope_scatter(const float* d_qkv_mod_f32, const float* d_q_norm_w, 
     qkv_norm_rope_scatter_kernel<<<static_cast<unsigned>(n_tokens), static_cast<unsigned>(head_dim), 0,
                                    static_cast<cudaStream_t>(stream)>>>(
         d_qkv_mod_f32, d_q_norm_w, d_k_norm_w, d_rope_f32, d_perm,
-        n_tokens, n_hq, n_hkv, head_dim, num_modality, s0, s1, eps,
+        n_tokens, n_hq, n_hkv, head_dim, rope_dim, num_modality, s0, s1, eps,
         d_q_seq_bf16, d_k_seq_bf16, d_v_seq_bf16);
 }
 

@@ -10,6 +10,7 @@ inline constexpr int kHiddenSize = 6144;
 inline constexpr int kHeadDim = 128;
 inline constexpr int kNumHeadsQ = 64;
 inline constexpr int kNumHeadsKV = 8;
+inline constexpr int kRopeDim = kHiddenSize / kNumHeadsQ; // 96 (matches FourierRope(hidden_size // num_heads_q))
 inline constexpr int kNumStreams = 4;
 inline constexpr int kIntermediateSize = 16384;
 inline constexpr int kSplitMergeSize = 8192;

@@ -567,7 +567,7 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
     permute_rows_bf16(d_hidden_seq, ws_.d_perm, S, 24576, ws_.d_streams, cs);
 
     cudaMemcpyAsync(ws_.d_chunk_a, cond.coords.data(), static_cast<size_t>(S) * 10 * 4, cudaMemcpyHostToDevice, cs);
-    compute_fourier_rope(static_cast<const float*>(ws_.d_chunk_a), S, kHeadDim, true, ws_.d_rope, cs);
+    compute_fourier_rope(static_cast<const float*>(ws_.d_chunk_a), S, kRopeDim, true, ws_.d_rope, cs);
     cudaStreamSynchronize(cs);
     m.pre_ms = static_cast<double>(basalt::platform::now_us() - t_step0) * 1e-3;
 

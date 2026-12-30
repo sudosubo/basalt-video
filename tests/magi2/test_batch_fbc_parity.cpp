@@ -165,7 +165,7 @@ bool test_batch_clip_equivalence(const std::string& pack_path) {
         // Clip 0: 128 tokens (80 vid, 24 aud, 24 txt), Clip 1: 128 tokens (80 vid, 24 aud, 24 txt)
         // Batch=2 packs modality-sorted [160 vid, 48 aud, 48 txt]
         std::vector<uint16_t> s_c0(S1 * 4 * kHiddenSize), s_c1(S1 * 4 * kHiddenSize);
-        std::vector<float> r_c0(S1 * D), r_c1(S1 * D);
+        std::vector<float> r_c0(S1 * kRopeDim), r_c1(S1 * kRopeDim);
         for (auto& x : s_c0) x = f2bf(det_rand(rng, 0.4f));
         for (auto& x : s_c1) x = f2bf(det_rand(rng, 0.4f));
         for (auto& x : r_c0) x = det_rand(rng, 1.0f);
@@ -202,9 +202,9 @@ bool test_batch_clip_equivalence(const std::string& pack_path) {
         for (int i = 0; i < 24; ++i) { p2[160 + i] = 80 + i; p2[184 + i] = S1 + 80 + i; }
         for (int i = 0; i < 24; ++i) { p2[208 + i] = 104 + i; p2[232 + i] = S1 + 104 + i; }
 
-        std::vector<float> r_b2(S2 * D);
+        std::vector<float> r_b2(S2 * kRopeDim);
         std::copy(r_c0.begin(), r_c0.end(), r_b2.begin());
-        std::copy(r_c1.begin(), r_c1.end(), r_b2.begin() + S1 * D);
+        std::copy(r_c1.begin(), r_c1.end(), r_b2.begin() + S1 * kRopeDim);
 
         const ClipSpan sp2[2] = {{0, S1, S1}, {S1, S2, S2}};
         cudaMemcpy(ws2.d_streams, s_b2.data(), s_b2.size() * 2, cudaMemcpyHostToDevice);

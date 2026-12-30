@@ -14,15 +14,15 @@ void rms_norm_bf16_to_f32(const uint16_t* d_x, const float* d_w, int n_tokens, i
 void rms_norm_unscaled_bf16_to_f32(const uint16_t* d_x, int n_tokens, int dim, float eps,
                                    float* d_out_f32, void* stream);
 
-/// Compute FourierRoPE [L, 128] (FP32) from multimodal 4-axis coords [L, 10] (FP32).
-void compute_fourier_rope(const float* d_coords, int n_tokens, int head_dim, bool multimodal,
+/// Compute FourierRoPE [L, rope_dim] (FP32) from multimodal 4-axis coords [L, 10] (FP32).
+void compute_fourier_rope(const float* d_coords, int n_tokens, int rope_dim, bool multimodal,
                           float* d_rope_f32, void* stream);
 
 /// Apply per-modality q_norm + perm scatter + Fourier RoPE on QKV [S, 10240] (FP32)
 /// -> sequence-ordered Q [S, 64, 128] BF16, K [S, 8, 128] BF16, V [S, 8, 128] BF16.
 void qkv_norm_rope_scatter(const float* d_qkv_mod_f32, const float* d_q_norm_w, const float* d_k_norm_w,
                            const float* d_rope_f32, const int32_t* d_perm,
-                           int n_tokens, int n_hq, int n_hkv, int head_dim,
+                           int n_tokens, int n_hq, int n_hkv, int head_dim, int rope_dim,
                            int num_modality, int s0, int s1, int s2, float eps,
                            uint16_t* d_q_seq_bf16, uint16_t* d_k_seq_bf16, uint16_t* d_v_seq_bf16,
                            void* stream);

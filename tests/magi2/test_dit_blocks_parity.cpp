@@ -328,13 +328,13 @@ bool test_rope_and_swiglu() {
 
     float *d_coords = nullptr, *d_rope = nullptr, *d_gu = nullptr, *d_sw = nullptr;
     CK_CUDA(cudaMalloc(&d_coords, h_coords.size() * 4));
-    CK_CUDA(cudaMalloc(&d_rope, static_cast<size_t>(S) * D * 4));
+    CK_CUDA(cudaMalloc(&d_rope, static_cast<size_t>(S) * kRopeDim * 4));
     CK_CUDA(cudaMalloc(&d_gu, h_gu.size() * 4));
     CK_CUDA(cudaMalloc(&d_sw, ref_sw.size() * 4));
     CK_CUDA(cudaMemcpy(d_coords, h_coords.data(), h_coords.size() * 4, cudaMemcpyHostToDevice));
     CK_CUDA(cudaMemcpy(d_gu, h_gu.data(), h_gu.size() * 4, cudaMemcpyHostToDevice));
 
-    compute_fourier_rope(d_coords, S, D, true, d_rope, nullptr);
+    compute_fourier_rope(d_coords, S, kRopeDim, true, d_rope, nullptr);
     swiglu7_f32(d_gu, S, Ff, d_sw, nullptr);
     CK_CUDA(cudaDeviceSynchronize());
 
@@ -374,23 +374,82 @@ bool test_rope_and_swiglu() {
     CK_CUDA(cudaMemcpy(d_perm, h_perm.data(), S * 4, cudaMemcpyHostToDevice));
     CK_CUDA(cudaMemcpy(d_inv, h_inv.data(), S * 4, cudaMemcpyHostToDevice));
 
-    qkv_norm_rope_scatter(d_qkv, d_qn, d_kn, d_rope, d_inv, S, Hq, Hkv, D, 3, 40, 24, 32, 1e-6f, d_q, d_k, d_v, nullptr);
+    qkv_norm_rope_scatter(d_qkv, d_qn, d_kn, d_rope, d_inv, S, Hq, Hkv, D, kRopeDim, 3, 40, 24, 32, 1e-6f, d_q, d_k, d_v, nullptr);
     attn_gate_gather_f32(d_q, d_g, d_perm, S, Hq, D, d_mod_out, nullptr);
     CK_CUDA(cudaDeviceSynchronize());
 
-    std::vector<float> got_rope(static_cast<size_t>(S) * D);
+    std::vector<float> got_rope(static_cast<size_t>(S) * kRopeDim);
     CK_CUDA(cudaMemcpy(got_rope.data(), d_rope, got_rope.size() * 4, cudaMemcpyDeviceToHost));
     bool finite = true;
     for (float v : got_rope) finite = finite && std::isfinite(v);
 
-    std::printf("[ops:sw7]  cos_sim=%.6f rel_l2=%.6f | rope_finite=%s\n",
-                m_sw.cos_sim, m_sw.rel_l2, finite ? "true" : "false");
+    // Exact CPU reference for FourierRope(kRopeDim=96, multimodal=true): 4 axes x 12 bands -> [sin(48) | cos(48)]
+    std::vector<float> ref_rope(static_cast<size_t>(S) * kRopeDim);
+    constexpr int kBands = kRopeDim / 8;
+    constexpr int kHalf = kRopeDim / 2;
+    for (int t = 0; t < S; ++t) {
+        const float* c = h_coords.data() + static_cast<size_t>(t) * 10;
+        float pos[4] = {c[0], 0.0f, 0.0f, 0.0f};
+        for (int a = 0; a < 3; ++a) {
+            const float thw = c[1 + a], sz = c[4 + a], rf = c[7 + a];
+            const float sc = (rf == 1.0f && sz == 1.0f) ? 1.0f : (rf - 1.0f) / (sz - 1.0f);
+            const float ctr = (a == 0) ? 0.0f : (sz - 1.0f) * 0.5f;
+            pos[1 + a] = (thw - ctr) * sc;
+        }
+        for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < kBands; ++b) {
+                const float band = 1.0f / std::pow(10000.0f, static_cast<float>(b) / static_cast<float>(kBands));
+                const float ang = pos[a] * band;
+                ref_rope[static_cast<size_t>(t) * kRopeDim + a * kBands + b] = std::sin(ang);
+                ref_rope[static_cast<size_t>(t) * kRopeDim + kHalf + a * kBands + b] = std::cos(ang);
+            }
+        }
+    }
+    const auto m_rope = compute_metrics(got_rope, ref_rope);
+
+    // Verify partial RoPE on Q: [0..95] rotated by kRopeDim=96, [96..127] strictly unrotated
+    std::vector<uint16_t> got_q_bf16(static_cast<size_t>(S) * Hq * D);
+    CK_CUDA(cudaMemcpy(got_q_bf16.data(), d_q, got_q_bf16.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<float> got_q_rot, ref_q_rot, got_q_rest, ref_q_rest;
+    const int qkv_ld = (Hq + 2 * Hkv) * D;
+    for (int r = 0; r < S; ++r) {
+        const int seq = h_inv[static_cast<size_t>(r)];
+        const float* rp = ref_rope.data() + static_cast<size_t>(seq) * kRopeDim;
+        for (int h = 0; h < 4; ++h) {
+            const float* qr = h_qkv.data() + static_cast<size_t>(r) * qkv_ld + h * D;
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) ss += static_cast<double>(qr[d]) * qr[d];
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + 1e-6));
+            float qn[128];
+            for (int d = 0; d < D; ++d) qn[d] = qr[d] * inv;
+            const uint16_t* gq = got_q_bf16.data() + (static_cast<size_t>(seq) * Hq + h) * D;
+            for (int d = 0; d < D; ++d) {
+                const float gv = bf2f(gq[d]);
+                if (d < kHalf) {
+                    got_q_rot.push_back(gv);
+                    ref_q_rot.push_back(qn[d] * rp[kHalf + d] - qn[d + kHalf] * rp[d]);
+                } else if (d < kRopeDim) {
+                    got_q_rot.push_back(gv);
+                    ref_q_rot.push_back(qn[d] * rp[d] + qn[d - kHalf] * rp[d - kHalf]);
+                } else {
+                    got_q_rest.push_back(gv);
+                    ref_q_rest.push_back(qn[d]);
+                }
+            }
+        }
+    }
+    const auto m_qrot = compute_metrics(got_q_rot, ref_q_rot);
+    const auto m_qrest = compute_metrics(got_q_rest, ref_q_rest);
+
+    std::printf("[ops:sw7]  cos_sim=%.6f rel_l2=%.6f | rope96 cos=%.6f rel=%.6f | q_rot cos=%.6f | q_rest[96:128] cos=%.6f\n",
+                m_sw.cos_sim, m_sw.rel_l2, m_rope.cos_sim, m_rope.rel_l2, m_qrot.cos_sim, m_qrest.cos_sim);
 
     cudaFree(d_coords); cudaFree(d_rope); cudaFree(d_gu); cudaFree(d_sw);
     cudaFree(d_qkv); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_g); cudaFree(d_mod_out);
     cudaFree(d_perm); cudaFree(d_inv); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
 
-    return m_sw.cos_sim >= 0.99999 && finite;
+    return m_sw.cos_sim >= 0.99999 && finite && m_rope.cos_sim >= 0.999999 && m_rope.rel_l2 < 1e-4 &&
+           m_qrot.cos_sim >= 0.9999 && m_qrest.cos_sim >= 0.9999;
 }
 
 }  // namespace
@@ -437,7 +496,7 @@ bool run_block_parity_cli(const std::string& pack_path, int layer_idx,
     const int valid_tokens = hdr[1];
     const int mod_sizes[3] = {hdr[2], hdr[3], hdr[4]};
     std::vector<uint16_t> h_streams(static_cast<size_t>(n_tokens) * 4 * kHiddenSize);
-    std::vector<float> h_rope(static_cast<size_t>(n_tokens) * kHeadDim);
+    std::vector<float> h_rope(static_cast<size_t>(n_tokens) * kRopeDim);
     std::vector<int32_t> h_perm(static_cast<size_t>(n_tokens));
     ifs.read(reinterpret_cast<char*>(h_streams.data()), static_cast<std::streamsize>(h_streams.size() * 2));
     ifs.read(reinterpret_cast<char*>(h_rope.data()), static_cast<std::streamsize>(h_rope.size() * 4));

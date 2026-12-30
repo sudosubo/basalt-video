@@ -93,7 +93,7 @@ class DitWorkspace {
 
     // Persistent across layers within one step:
     uint16_t* d_streams = nullptr;  // [max_tokens, 4, 6144] BF16 (updated in place)
-    float* d_rope = nullptr;        // [max_tokens, 128] FP32
+    float* d_rope = nullptr;        // [max_tokens, kRopeDim=96] FP32
     int32_t* d_perm = nullptr;      // [max_tokens] int32
     ClipSpan* d_spans = nullptr;    // up to 32 ClipSpan entries
 

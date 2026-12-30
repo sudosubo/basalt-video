@@ -240,7 +240,7 @@ bool run_attention_common(int layer_idx, const uint8_t* blob,
                 }
             }
             qkv_norm_rope_scatter(d_qkv_chunk, qw, kw, ws.d_rope, ws.d_perm + cur,
-                                  len, kNumHeadsQ, kNumHeadsKV, kHeadDim, 1, len, 0, 0, 1e-6f,
+                                  len, kNumHeadsQ, kNumHeadsKV, kHeadDim, kRopeDim, 1, len, 0, 0, 1e-6f,
                                   ws.d_q_seq, ws.d_k_seq, ws.d_v_seq, stream);
         }
         row += seg_len;
@@ -338,7 +338,7 @@ bool DitWorkspace::init(int max_tokens, int chunk_tokens, std::string* err) {
     const size_t S = static_cast<size_t>(max_tokens_);
     const size_t C = static_cast<size_t>(chunk_tokens_);
     if (!alloc(&d_streams, S * kNumStreams * kHiddenSize * sizeof(uint16_t), "d_streams")) return false;
-    if (!alloc(&d_rope, S * kHeadDim * sizeof(float), "d_rope")) return false;
+    if (!alloc(&d_rope, S * kRopeDim * sizeof(float), "d_rope")) return false;
     if (!alloc(&d_perm, S * sizeof(int32_t), "d_perm")) return false;
     if (!alloc(&d_spans, 32 * sizeof(ClipSpan), "d_spans")) return false;
     if (!alloc(&d_hp, S * kNumStreams * sizeof(uint16_t), "d_hp")) return false;

@@ -44,7 +44,7 @@ def _require_exists(path: Path, label: str) -> None:
         raise FileNotFoundError(f"missing {label}: {path}")
 
 
-def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int = 17, w_lat: int = 30):
+def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int = 17, w_lat: int = 30, fps: float = FPS):
     import math
     import numpy as np
 
@@ -53,7 +53,7 @@ def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int =
     stride = 4
     total = batch * seq_len
     s_vid = min(t_lat * h_lat * w_lat, max(1, seq_len - 2))
-    clip_sec = (1.0 + (t_lat - 1) * stride) / FPS
+    clip_sec = (1.0 + (t_lat - 1) * stride) / float(fps)
     s_aud = min(max(1, int(math.ceil(clip_sec * audio_latent_fps))), max(1, seq_len - s_vid - 1))
     n_txt = seq_len - s_vid - s_aud
     seconds = max(clip_sec, s_aud / audio_latent_fps)
@@ -62,9 +62,9 @@ def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int =
     if t_lat == 1:
         vid_t = np.zeros(1, dtype=np.float32)
     else:
-        chunk = (seconds - 1.0 / FPS) / float(t_lat - 1)
+        chunk = (seconds - 1.0 / float(fps)) / float(t_lat - 1)
         idx_t_v = np.arange(t_lat - 1, dtype=np.float32)
-        vid_t = np.concatenate([np.zeros(1, dtype=np.float32), 1.0 / FPS + chunk * (idx_t_v + 0.5)]) * time_pos_fps
+        vid_t = np.concatenate([np.zeros(1, dtype=np.float32), 1.0 / float(fps) + chunk * (idx_t_v + 0.5)]) * time_pos_fps
     aud_t = (np.arange(s_aud, dtype=np.float32) + 0.5) * (seconds / float(s_aud)) * time_pos_fps
 
     modality = np.empty(total, dtype=np.uint8)
@@ -589,9 +589,9 @@ def cmd_decode(args: argparse.Namespace) -> int:
         return 0 if args.dry_run else 2
 
     import math
-    t_lat, h_lat, w_lat = 30, 17, 30
+    t_lat, h_lat, w_lat, fps = int(args.t_lat), int(args.h_lat), int(args.w_lat), float(args.fps)
     s_vid = t_lat * h_lat * w_lat
-    clip_sec = (1.0 + (t_lat - 1) * 4) / FPS
+    clip_sec = (1.0 + (t_lat - 1) * 4) / fps
     s_aud = min(max(1, int(math.ceil(clip_sec * (AUDIO_SAMPLE_RATE / 1024.0)))), max(1, lat.shape[0] - s_vid - 1))
     if args.dry_run:
         print(f"[sidecar:decode] dry-run ok: vid={s_vid} aud={s_aud} -> {out_mp4}")
@@ -611,19 +611,20 @@ def cmd_decode(args: argparse.Namespace) -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vid_48 = lat[: t_lat * h_lat * w_lat, :48].reshape(t_lat, h_lat, w_lat, 48)
-    vid_t = torch.from_numpy(np.transpose(vid_48, (3, 0, 1, 2))[None]).to(device=device, dtype=torch.float32)
+    vae_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    vid_t = torch.from_numpy(np.transpose(vid_48, (3, 0, 1, 2))[None]).to(device=device, dtype=vae_dtype)
 
     tv0 = time.perf_counter()
-    v_dec = get_turbo_vaed(str(video_vae), device=device, weight_dtype=torch.float32)
+    v_dec = get_turbo_vaed(str(video_vae), device=device, weight_dtype=vae_dtype)
     with torch.no_grad():
         frames_t = v_dec.decode(vid_t)
-    frames_u8 = ((frames_t[0].permute(1, 2, 3, 0).clamp(-1, 1) * 0.5 + 0.5) * 255.0).to(torch.uint8).cpu().numpy()
+    frames_u8 = ((frames_t[0].float().permute(1, 2, 3, 0).clamp(-1, 1) * 0.5 + 0.5) * 255.0).to(torch.uint8).cpu().numpy()
     del v_dec, frames_t, vid_t
     if device.type == "cuda":
         torch.cuda.empty_cache()
     t_vid = time.perf_counter() - tv0
 
-    n_aud = min(s_aud, max(1, int(np.ceil((frames_u8.shape[0] / FPS) * AUDIO_SAMPLE_RATE / 1024))))
+    n_aud = min(s_aud, max(1, int(np.ceil((frames_u8.shape[0] / fps) * AUDIO_SAMPLE_RATE / 1024))))
     ta0 = time.perf_counter()
     a_dec = AudioVAE(str(audio_vae), str(audio_stats), device=device)
     with torch.no_grad():
@@ -636,7 +637,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
     t_aud = time.perf_counter() - ta0
 
     tm0 = time.perf_counter()
-    _mux_mp4(ffmpeg, out_mp4, frames_u8, audio_f32, fps=FPS)
+    _mux_mp4(ffmpeg, out_mp4, frames_u8, audio_f32, fps=fps)
     t_mux = time.perf_counter() - tm0
     print(f"[sidecar:decode] video_vae={t_vid:.2f}s audio_vae={t_aud:.2f}s mux={t_mux:.2f}s total={time.perf_counter()-t0:.2f}s")
     if args.check_mp4:
@@ -654,6 +655,7 @@ def cmd_all(args: argparse.Namespace) -> int:
     enc_cmd = base + [
         "encode", "--prompt", args.prompt, "--cond-out", str(cond_path),
         "--batch", str(args.batch), "--seq-len", str(args.seq_len), "--seed", str(args.seed),
+        "--t-lat", str(args.t_lat), "--h-lat", str(args.h_lat), "--w-lat", str(args.w_lat), "--fps", str(args.fps),
     ]
     if args.text_encoder:
         enc_cmd += ["--text-encoder", args.text_encoder]
@@ -685,7 +687,8 @@ def cmd_all(args: argparse.Namespace) -> int:
     if subprocess.call(run_cmd) != 0:
         return 1
 
-    dec_cmd = base + ["decode", "--latents-in", str(lat_path), "--out", args.out]
+    dec_cmd = base + ["decode", "--latents-in", str(lat_path), "--out", args.out,
+                      "--t-lat", str(args.t_lat), "--h-lat", str(args.h_lat), "--w-lat", str(args.w_lat), "--fps", str(args.fps)]
     for flag, val in [
         ("--video-vae", args.video_vae),
         ("--audio-vae", args.audio_vae),
@@ -714,6 +717,10 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--batch", type=int, default=1)
     pe.add_argument("--seq-len", type=int, default=17000)
     pe.add_argument("--seed", type=int, default=42)
+    pe.add_argument("--t-lat", type=int, default=30)
+    pe.add_argument("--h-lat", type=int, default=17)
+    pe.add_argument("--w-lat", type=int, default=30)
+    pe.add_argument("--fps", type=float, default=FPS)
     pe.add_argument("--allow-synthetic", action="store_true")
     pe.set_defaults(func=cmd_encode)
 
@@ -749,6 +756,10 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--check-mp4", action="store_true")
     pd.add_argument("--preview-dir", default="")
     pd.add_argument("--dry-run", action="store_true")
+    pd.add_argument("--t-lat", type=int, default=30)
+    pd.add_argument("--h-lat", type=int, default=17)
+    pd.add_argument("--w-lat", type=int, default=30)
+    pd.add_argument("--fps", type=float, default=FPS)
     pd.set_defaults(func=cmd_decode)
 
     pa = sub.add_parser("all", help="Run encode, run, and decode in isolated subprocesses")
@@ -769,6 +780,10 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--video-shift", type=float, default=7.0)
     pa.add_argument("--audio-shift", type=float, default=3.0)
     pa.add_argument("--seed", type=int, default=42)
+    pa.add_argument("--t-lat", type=int, default=30)
+    pa.add_argument("--h-lat", type=int, default=17)
+    pa.add_argument("--w-lat", type=int, default=30)
+    pa.add_argument("--fps", type=float, default=FPS)
     pa.add_argument("--batch", type=int, default=1)
     pa.add_argument("--seq-len", type=int, default=17000)
     pa.add_argument("--dense-terms", type=int, default=3, choices=[2, 3])
