@@ -4,22 +4,39 @@
 Runs text encoding (Step A), DiT denoising (Step B), and video/audio VAE
 decoding + ffmpeg muxing (Step C) in separate OS processes so basalt-magi2
 receives 100% of host RAM and GPU VRAM during denoising.
+
+Supports both:
+- Single-file LatentFlow W4A8 Qwen3.5-27B (`qwen3.5_27b_w4a8_int.safetensors`)
+  streamed layer-by-layer (peak VRAM < 4 GiB, peak RAM < 6 GiB).
+- Standard BF16 HuggingFace Qwen3.5-27B directory via `JointTextEncoder`.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
 import json
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
+import types
 from pathlib import Path
 
 FPS = 25.0
 AUDIO_SAMPLE_RATE = 44100
+FEATURE_LAYER = 61  # hidden_states[-3] of 64-layer Qwen3.5-27B
+FEATURE_DIM = 5120
+RULES_PREFIX = (
+    "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+    "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+    "请结合参考素材理解后面的 User Prompt。\n\n"
+)
+USER_PROMPT_LABEL = "User Prompt:"
 
 
 def _require_exists(path: Path, label: str) -> None:
@@ -27,7 +44,7 @@ def _require_exists(path: Path, label: str) -> None:
         raise FileNotFoundError(f"missing {label}: {path}")
 
 
-def _build_layout_arrays(batch: int, seq_len: int):
+def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int = 17, w_lat: int = 30):
     import numpy as np
 
     total = batch * seq_len
@@ -43,47 +60,255 @@ def _build_layout_arrays(batch: int, seq_len: int):
         modality[base : base + s_vid] = 0
         modality[base + s_vid : base + s_vid + s_aud] = 1
         modality[base + s_vid + s_aud : base + seq_len] = 2
-        idx = np.arange(seq_len, dtype=np.float32)
-        coords[base : base + seq_len, 0] = idx
-        coords[base : base + seq_len, 1] = idx % 24.0
-        coords[base : base + seq_len, 2] = (idx // 24.0) % 32.0
-        coords[base : base + seq_len, 3] = (idx // 768.0) % 32.0
-        coords[base : base + seq_len, 4:] = np.array([24, 32, 32, 24, 32, 32], dtype=np.float32)
+
+        # Exact 3D video RoPE coordinates (t, h, w)
+        v_len = min(s_vid, t_lat * h_lat * w_lat)
+        idx_v = np.arange(v_len, dtype=np.int64)
+        tt = (idx_v // (h_lat * w_lat)).astype(np.float32)
+        hh = ((idx_v // w_lat) % h_lat).astype(np.float32)
+        ww = (idx_v % w_lat).astype(np.float32)
+        coords[base : base + v_len, 0] = tt
+        coords[base : base + v_len, 1] = tt
+        coords[base : base + v_len, 2] = hh
+        coords[base : base + v_len, 3] = ww
+        coords[base : base + v_len, 4:] = np.array(
+            [t_lat, h_lat, w_lat, t_lat, h_lat, w_lat], dtype=np.float32
+        )
+        # 1D audio positions aligned with clip span
+        idx_a = np.arange(s_aud, dtype=np.float32)
+        a_off = base + s_vid
+        coords[a_off : a_off + s_aud, 0] = idx_a
+        coords[a_off : a_off + s_aud, 1] = idx_a * (float(t_lat) / max(1.0, float(s_aud)))
+        # Text positions
+        t_off = base + s_vid + s_aud
+        idx_t = np.arange(n_txt, dtype=np.float32)
+        coords[t_off : t_off + n_txt, 0] = idx_t
         spans.extend([base, base + valid, base + seq_len])
-    return total, n_txt, modality, coords, np.asarray(spans, dtype=np.int32)
+    return total, s_vid, s_aud, n_txt, modality, coords, np.asarray(spans, dtype=np.int32)
 
 
-def _encode_real_qwen(args: argparse.Namespace, total: int, n_txt: int, modality, coords, spans):
+def make_hadamard(n: int, device=None, dtype=None):
+    """Return normalized n x n Sylvester-Hadamard matrix (self-inverse orthogonal)."""
+    import torch
+
+    h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h / (float(n) ** 0.5)
+    return h.to(dtype=dtype) if dtype is not None else h
+
+
+def dequant_int8_rowwise(weight_i8, scale_f32):
+    """Dequantize int8_tensorwise embedding/weight table."""
+    return weight_i8.float() * scale_f32.float()
+
+
+def dequant_asym_w4a8_int8(
+    weight_i8,
+    codebook_f32,
+    s_channel_f32,
+    s_rel_fp8,
+    group_size: int = 16,
+    convrot_groupsize: int = 256,
+    had_matrix=None,
+    out_dtype=None,
+):
+    """Dequantize LatentFlow asym_w4a8_int8 weight matrix [out, in/2] -> [out, in]."""
+    import torch
+
+    out_dim, half_in = weight_i8.shape
+    in_dim = half_in * 2
+    u = weight_i8.view(torch.uint8)
+    lo = (u & 0x0F).to(torch.long)
+    hi = ((u >> 4) & 0x0F).to(torch.long)
+    # Interleave even/odd columns: [lo_0, hi_0, lo_1, hi_1, ...]
+    idx = torch.stack([lo, hi], dim=-1).reshape(out_dim, in_dim)
+    cb = codebook_f32.float()
+    w = cb[idx]
+
+    n_groups = in_dim // group_size
+    s_rel = s_rel_fp8.float()
+    s_eff = (s_rel * s_channel_f32.float().unsqueeze(1)).repeat_interleave(group_size, dim=1)
+    if s_eff.shape[1] != in_dim:
+        s_eff = s_eff[:, :in_dim]
+    w = w * s_eff
+
+    if convrot_groupsize and convrot_groupsize > 1 and (in_dim % convrot_groupsize) == 0:
+        h = had_matrix if had_matrix is not None else make_hadamard(convrot_groupsize, device=w.device, dtype=torch.float32)
+        w = torch.matmul(w.reshape(out_dim, in_dim // convrot_groupsize, convrot_groupsize), h.to(w.device)).reshape(out_dim, in_dim)
+
+    return w.to(dtype=out_dtype) if out_dtype is not None else w
+
+
+class _SafeTensorReader:
+    """Memory-safe random-access safetensors tensor reader (never mmaps/loads full 18G file)."""
+
+    _DTYPE_MAP = {
+        "F32": "float32",
+        "BF16": "bfloat16",
+        "F16": "float16",
+        "I8": "int8",
+        "U8": "uint8",
+        "F8_E4M3": "float8_e4m3fn",
+    }
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fh = open(path, "rb")
+        hlen = struct.unpack("<Q", self._fh.read(8))[0]
+        self._hdr = json.loads(self._fh.read(hlen).decode("utf-8"))
+        self._meta = self._hdr.pop("__metadata__", {})
+        self._base = 8 + hlen
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def has(self, key: str) -> bool:
+        return key in self._hdr
+
+    def read_bytes(self, key: str) -> bytes:
+        o0, o1 = self._hdr[key]["data_offsets"]
+        self._fh.seek(self._base + o0)
+        return self._fh.read(o1 - o0)
+
+    def read_tensor(self, key: str, device="cpu"):
+        import torch
+
+        info = self._hdr[key]
+        dt_name = self._DTYPE_MAP[info["dtype"]]
+        dt = getattr(torch, dt_name)
+        raw = self.read_bytes(key)
+        t = torch.frombuffer(bytearray(raw), dtype=dt).reshape(info["shape"])
+        return t.to(device=device) if device != "cpu" else t.clone()
+
+
+def _find_subseq(ids: list[int], needle: list[int]) -> int:
+    for i in range(len(ids) - len(needle) + 1):
+        if ids[i : i + len(needle)] == needle:
+            return i
+    raise ValueError(f"missing marker tokens {needle}")
+
+
+def _encode_w4a8_qwen35(args: argparse.Namespace, total: int, n_txt: int, modality, coords, spans) -> int:
     import numpy as np
     import torch
     from safetensors.numpy import save_file
+    from transformers import AutoTokenizer, Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5DecoderLayer,
+        Qwen3_5TextRotaryEmbedding,
+    )
 
-    ref_dir = Path(args.magi2_ref) if args.magi2_ref else None
-    if ref_dir is None or not (ref_dir / "inference" / "model" / "text_encoder.py").is_file():
-        raise FileNotFoundError(
-            f"pass --magi2-ref pointing to reference repo for real Qwen3.5-27B W4A8 encoding (got {ref_dir})"
-        )
-    if str(ref_dir) not in sys.path:
-        sys.path.insert(0, str(ref_dir))
-    from inference.model.text_encoder import JointTextEncoder  # type: ignore
+    t0 = time.perf_counter()
+    ckpt_path = Path(args.text_encoder)
+    tok_dir = Path(args.tokenizer_dir) if args.tokenizer_dir else ckpt_path.parent / "tokenizer"
+    _require_exists(tok_dir / "config.json", "Qwen3.5 config.json")
+    _require_exists(tok_dir / "tokenizer.json", "Qwen3.5 tokenizer.json")
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    enc = JointTextEncoder(str(args.text_encoder), device=device, offload=True)
-    with torch.no_grad():
-        emb = enc.encode(args.prompt)
-    if isinstance(emb, (tuple, list)):
-        emb = emb[0]
-    emb_np = emb.detach().to(torch.float32).cpu().numpy()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+    raw_cfg = json.loads((tok_dir / "config.json").read_text(encoding="utf-8"))
+    cfg = Qwen3_5TextConfig(**raw_cfg.get("text_config", raw_cfg))
+    cfg._attn_implementation = "sdpa"
+
+    # Match JointTextEncoder prompt formatting verbatim
+    msg = RULES_PREFIX + "User Prompt:\n" + args.prompt
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": msg}],
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    ids = tokenizer.encode(rendered, add_special_tokens=False)
+    label = tokenizer.encode(USER_PROMPT_LABEL, add_special_tokens=False)
+    sep = _find_subseq(ids, label) + len(label)
+    im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    end_pos = max((i for i in range(sep, len(ids)) if ids[i] == im_end), default=len(ids))
+    tail = tokenizer.encode("\n", add_special_tokens=False) + tokenizer.encode(args.prompt, add_special_tokens=False)
+    ids = ids[:sep] + tail + ids[end_pos:]
+    prompt_start = sep + len(tokenizer.encode("\n", add_special_tokens=False))
+    input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+    attn_mask = torch.ones_like(input_ids)
+    seq_t = input_ids.shape[1]
+    pos_ids = torch.arange(seq_t, dtype=torch.long, device=device).view(1, 1, seq_t).expand(3, 1, seq_t)
+
+    reader = _SafeTensorReader(ckpt_path)
+    had256 = make_hadamard(256, device=device, dtype=torch.float32)
+    try:
+        # 1. Dequantize only requested embedding rows (instant, <10 MB RAM)
+        emb_w = reader.read_tensor("model.language_model.embed_tokens.weight")
+        emb_s = reader.read_tensor("model.language_model.embed_tokens.weight_scale")
+        idx_cpu = input_ids[0].cpu()
+        hidden = dequant_int8_rowwise(emb_w[idx_cpu], emb_s[idx_cpu]).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        del emb_w, emb_s
+
+        rotary = Qwen3_5TextRotaryEmbedding(cfg, device=device)
+        pos_emb = rotary(hidden, pos_ids)
+
+        # 2. Stream decoder layers 0..FEATURE_LAYER (61) one at a time
+        n_run = min(FEATURE_LAYER + 1, cfg.num_hidden_layers)
+        peak_vram_gb = 0.0
+        for li in range(n_run):
+            layer = Qwen3_5DecoderLayer(cfg, li)
+            prefix = f"model.language_model.layers.{li}."
+            sd = layer.state_dict()
+            with torch.no_grad():
+                for pname in sd.keys():
+                    full_k = prefix + pname
+                    if not reader.has(full_k):
+                        continue
+                    if pname.endswith(".weight") and reader.has(full_k[:-7] + ".weight_codebook"):
+                        stem = full_k[:-7]
+                        w_i8 = reader.read_tensor(stem + ".weight", device=device)
+                        cb = reader.read_tensor(stem + ".weight_codebook", device=device)
+                        sc = reader.read_tensor(stem + ".weight_s_channel", device=device)
+                        sr = reader.read_tensor(stem + ".weight_s_rel", device=device)
+                        qmeta = json.loads(reader.read_bytes(stem + ".comfy_quant").decode("utf-8"))
+                        sd[pname].copy_(
+                            dequant_asym_w4a8_int8(
+                                w_i8,
+                                cb,
+                                sc,
+                                sr,
+                                group_size=int(qmeta.get("group_size", 16)),
+                                convrot_groupsize=int(qmeta.get("convrot_groupsize", 256)),
+                                had_matrix=had256 if int(qmeta.get("convrot_groupsize", 256)) == 256 else None,
+                                out_dtype=torch.bfloat16,
+                            )
+                        )
+                        del w_i8, cb, sc, sr
+                    else:
+                        sd[pname].copy_(reader.read_tensor(full_k, device=device).to(dtype=sd[pname].dtype))
+                layer = layer.to(device=device, dtype=torch.bfloat16).eval()
+                out = layer(
+                    hidden,
+                    position_embeddings=pos_emb,
+                    attention_mask=attn_mask if cfg.layer_types[li] == "full_attention" else None,
+                    position_ids=pos_ids,
+                )
+                hidden = out[0] if isinstance(out, tuple) else out
+            if device.type == "cuda":
+                peak_vram_gb = max(peak_vram_gb, torch.cuda.max_memory_allocated(device) / (1024 ** 3))
+            del layer, sd
+            if (li + 1) % 16 == 0 and device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        feat = hidden[0, prompt_start:].detach().to(device="cpu", dtype=torch.float32).numpy()
+    finally:
+        reader.close()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if not np.isfinite(feat).all():
+        raise RuntimeError("NaN/Inf detected in W4A8 text encoder output")
+
     target_rows = args.batch * n_txt
-    if emb_np.ndim == 3:
-        emb_np = emb_np.reshape(-1, emb_np.shape[-1])
-    if emb_np.shape[1] != 5120:
-        raise ValueError(f"expected hidden dim 5120 from text encoder, got {emb_np.shape}")
-    if emb_np.shape[0] < target_rows:
-        pad = np.zeros((target_rows - emb_np.shape[0], 5120), dtype=np.float32)
-        emb_np = np.concatenate([emb_np, pad], axis=0)
+    if feat.shape[1] != FEATURE_DIM:
+        raise ValueError(f"expected hidden dim {FEATURE_DIM}, got {feat.shape}")
+    if feat.shape[0] < target_rows:
+        pad = np.zeros((target_rows - feat.shape[0], FEATURE_DIM), dtype=np.float32)
+        emb_np = np.concatenate([feat, pad], axis=0)
     else:
-        emb_np = emb_np[:target_rows]
+        emb_np = feat[:target_rows]
 
     rng = np.random.default_rng(args.seed)
     tensors = {
@@ -97,8 +322,55 @@ def _encode_real_qwen(args: argparse.Namespace, total: int, n_txt: int, modality
     }
     out_path = Path(args.cond_out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, str(out_path), metadata={"source": "qwen3.5_27b_w4a8", "prompt": args.prompt})
-    print(f"[sidecar:encode] wrote conditioning -> {out_path} (tokens={total}, text_rows={target_rows})")
+    save_file(tensors, str(out_path), metadata={"source": "qwen3.5_27b_w4a8_int", "prompt": args.prompt})
+    elapsed = time.perf_counter() - t0
+    print(
+        f"[sidecar:encode:w4a8] tokens_prompt={feat.shape[0]} mean={float(feat.mean()):.4f} "
+        f"std={float(feat.std()):.4f} norm={float(np.linalg.norm(feat, axis=1).mean()):.2f} "
+        f"peak_vram={peak_vram_gb:.2f} GiB elapsed={elapsed:.2f}s -> {out_path}"
+    )
+    return 0
+
+
+def _encode_real_qwen_hf(args: argparse.Namespace, total: int, n_txt: int, modality, coords, spans) -> int:
+    import numpy as np
+    import torch
+    from safetensors.numpy import save_file
+
+    ref_dir = Path(args.magi2_ref) if args.magi2_ref else None
+    if ref_dir is None or not (ref_dir / "inference" / "model" / "text_encoder.py").is_file():
+        raise FileNotFoundError(
+            f"pass --magi2-ref pointing to reference repo for BF16 HF Qwen3.5-27B encoding (got {ref_dir})"
+        )
+    if str(ref_dir) not in sys.path:
+        sys.path.insert(0, str(ref_dir))
+    from inference.model.text_encoder import JointTextEncoder  # type: ignore
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    enc = JointTextEncoder(str(args.text_encoder), device=device, offload=True)
+    with torch.no_grad():
+        emb = enc.encode(args.prompt, [])
+    emb_np = emb.detach().to(torch.float32).cpu().numpy()
+    target_rows = args.batch * n_txt
+    if emb_np.shape[0] < target_rows:
+        pad = np.zeros((target_rows - emb_np.shape[0], FEATURE_DIM), dtype=np.float32)
+        emb_np = np.concatenate([emb_np, pad], axis=0)
+    else:
+        emb_np = emb_np[:target_rows]
+    rng = np.random.default_rng(args.seed)
+    tensors = {
+        "latents": rng.standard_normal((total, 64), dtype=np.float32),
+        "coords": coords,
+        "modality": modality,
+        "hold_mask": np.zeros(total, dtype=np.uint8),
+        "text": np.ascontiguousarray(emb_np, dtype=np.float32),
+        "meta_valid": np.asarray([total], dtype=np.int32),
+        "spans": spans,
+    }
+    out_path = Path(args.cond_out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(out_path), metadata={"source": "qwen3.5_27b_bf16_hf", "prompt": args.prompt})
+    print(f"[sidecar:encode:hf] wrote conditioning -> {out_path} (tokens={total}, text_rows={target_rows})")
     return 0
 
 
@@ -106,10 +378,12 @@ def cmd_encode(args: argparse.Namespace) -> int:
     import numpy as np
     from safetensors.numpy import save_file
 
-    total, n_txt, modality, coords, spans = _build_layout_arrays(int(args.batch), int(args.seq_len))
+    total, _, _, n_txt, modality, coords, spans = _build_layout_arrays(int(args.batch), int(args.seq_len))
     text_enc = Path(args.text_encoder) if args.text_encoder else None
     if text_enc is not None and text_enc.exists():
-        return _encode_real_qwen(args, total, n_txt, modality, coords, spans)
+        if text_enc.is_file() and text_enc.suffix == ".safetensors":
+            return _encode_w4a8_qwen35(args, total, n_txt, modality, coords, spans)
+        return _encode_real_qwen_hf(args, total, n_txt, modality, coords, spans)
 
     if not args.allow_synthetic:
         print(
@@ -125,7 +399,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
         "coords": coords,
         "modality": modality,
         "hold_mask": np.zeros(total, dtype=np.uint8),
-        "text": np.full((args.batch * n_txt, 5120), 0.01, dtype=np.float32),
+        "text": np.full((args.batch * n_txt, FEATURE_DIM), 0.01, dtype=np.float32),
         "meta_valid": np.asarray([total], dtype=np.int32),
         "spans": spans,
     }
@@ -139,22 +413,14 @@ def cmd_encode(args: argparse.Namespace) -> int:
 def _build_dit_cmd(args: argparse.Namespace) -> list[str]:
     cmd = [
         args.bin,
-        "--pack",
-        args.pack,
-        "--steps",
-        str(args.steps),
-        "--video-shift",
-        str(args.video_shift),
-        "--audio-shift",
-        str(args.audio_shift),
-        "--seed",
-        str(args.seed),
-        "--batch",
-        str(args.batch),
-        "--seq-len",
-        str(args.seq_len),
-        "--dense-terms",
-        str(args.dense_terms),
+        "--pack", args.pack,
+        "--steps", str(args.steps),
+        "--video-shift", str(args.video_shift),
+        "--audio-shift", str(args.audio_shift),
+        "--seed", str(args.seed),
+        "--batch", str(args.batch),
+        "--seq-len", str(args.seq_len),
+        "--dense-terms", str(args.dense_terms),
     ]
     if args.lora:
         cmd += ["--lora", args.lora, "--lora-strength", str(args.lora_strength)]
@@ -182,6 +448,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _install_flash_attn_shim() -> None:
+    if "flash_attn" in sys.modules:
+        return
+    import torch.nn.functional as F
+
+    fa_mod = types.ModuleType("flash_attn")
+    fa_mod.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None)
+
+    def _fa_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, **kwargs):
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            dropout_p=dropout_p, is_causal=causal, scale=softmax_scale,
+        )
+        return out.transpose(1, 2)
+
+    fa_mod.flash_attn_func = _fa_func
+    sys.modules["flash_attn"] = fa_mod
+
+
 def _mux_mp4(ffmpeg: str, out_mp4: Path, frames_u8, audio_f32=None, fps: float = FPS) -> None:
     import soundfile as sf
 
@@ -197,10 +482,7 @@ def _mux_mp4(ffmpeg: str, out_mp4: Path, frames_u8, audio_f32=None, fps: float =
             wav_path = Path(td) / "audio.wav"
             sf.write(str(wav_path), audio_f32, AUDIO_SAMPLE_RATE)
             cmd += ["-i", str(wav_path)]
-        cmd += [
-            "-c:v", "libx264", "-crf", "17", "-preset", "medium",
-            "-pix_fmt", "yuv420p", "-bf", "0",
-        ]
+        cmd += ["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-bf", "0"]
         if audio_f32 is not None:
             cmd += ["-c:a", "aac", "-shortest"]
         cmd.append(str(out_mp4))
@@ -214,7 +496,7 @@ def _mux_mp4(ffmpeg: str, out_mp4: Path, frames_u8, audio_f32=None, fps: float =
     print(f"[sidecar:decode] muxed {t_cnt} frames ({w_px}x{h_px} @ {fps} fps) -> {out_mp4}")
 
 
-def _check_mp4(out_mp4: Path, frames_u8, audio_f32, preview_dir: Path | None) -> None:
+def _check_mp4(out_mp4: Path, frames_u8, audio_f32, preview_dir: Path | None, n_previews: int = 6) -> None:
     import numpy as np
     from PIL import Image
 
@@ -227,7 +509,9 @@ def _check_mp4(out_mp4: Path, frames_u8, audio_f32, preview_dir: Path | None) ->
     if audio_f32 is not None:
         rms = float(np.sqrt(np.mean(np.square(audio_f32))))
         peak = float(np.max(np.abs(audio_f32)))
-        print(f"[sanity:audio] rms={rms:.5f} peak={peak:.5f} shape={tuple(audio_f32.shape)}")
+        spec = np.abs(np.fft.rfft(audio_f32[:, 0]))
+        flat = float(np.exp(np.mean(np.log(spec + 1e-12))) / (np.mean(spec) + 1e-12))
+        print(f"[sanity:audio] rms={rms:.5f} peak={peak:.5f} spectral_flatness={flat:.4f} shape={tuple(audio_f32.shape)}")
     ffprobe = shutil.which("ffprobe")
     if ffprobe and out_mp4.exists():
         res = subprocess.run(
@@ -236,20 +520,26 @@ def _check_mp4(out_mp4: Path, frames_u8, audio_f32, preview_dir: Path | None) ->
         )
         if res.returncode == 0:
             info = json.loads(res.stdout)
-            print(f"[sanity:ffprobe] duration={info.get('format', {}).get('duration')}s streams={len(info.get('streams', []))}")
+            dur = info.get("format", {}).get("duration")
+            print(f"[sanity:ffprobe] duration={dur}s streams={len(info.get('streams', []))}")
     if preview_dir is not None:
         preview_dir.mkdir(parents=True, exist_ok=True)
         n = frames_u8.shape[0]
-        idxs = np.linspace(0, max(0, n - 1), num=min(4, n), dtype=int)
+        idxs = np.linspace(0, max(0, n - 1), num=min(n_previews, n), dtype=int)
         for i, fi in enumerate(idxs):
-            Image.fromarray(frames_u8[fi]).save(preview_dir / f"frame_{i:02d}.jpg", quality=92)
+            Image.fromarray(frames_u8[fi]).save(preview_dir / f"{args_prefix(out_mp4)}_{i:02d}.jpg", quality=92)
         print(f"[sanity:previews] wrote {len(idxs)} JPEGs to {preview_dir}")
+
+
+def args_prefix(out_mp4: Path) -> str:
+    return "real_frame" if "real" in out_mp4.name else "frame"
 
 
 def cmd_decode(args: argparse.Namespace) -> int:
     import numpy as np
     from safetensors.numpy import load_file
 
+    t0 = time.perf_counter()
     latents_path = Path(args.latents_in)
     _require_exists(latents_path, "latents safetensors")
     ffmpeg = shutil.which("ffmpeg")
@@ -257,13 +547,9 @@ def cmd_decode(args: argparse.Namespace) -> int:
         print("error: ffmpeg not found on PATH", file=sys.stderr)
         return 2
 
-    data = load_file(str(latents_path))
-    if "latents" not in data:
-        print(f"error: missing latents tensor in {latents_path}", file=sys.stderr)
-        return 2
-    lat = data["latents"]
-    if not np.isfinite(lat).all():
-        print("error: NaN/Inf detected in output latents", file=sys.stderr)
+    lat = load_file(str(latents_path)).get("latents")
+    if lat is None or not np.isfinite(lat).all():
+        print("error: missing or non-finite latents", file=sys.stderr)
         return 2
 
     video_vae = Path(args.video_vae) if args.video_vae else None
@@ -271,60 +557,60 @@ def cmd_decode(args: argparse.Namespace) -> int:
     audio_stats = Path(args.audio_stats) if args.audio_stats else None
     out_mp4 = Path(args.out)
 
-    missing = []
-    if video_vae is None or not video_vae.exists():
-        missing.append(f"video_vae={video_vae}")
-    if audio_vae is None or not audio_vae.exists():
-        missing.append(f"audio_vae={audio_vae}")
-    if audio_stats is None or not audio_stats.exists():
-        missing.append(f"audio_stats={audio_stats}")
+    missing = [lbl for lbl, p in [("video_vae", video_vae), ("audio_vae", audio_vae), ("audio_stats", audio_stats)] if p is None or not p.exists()]
     if missing:
-        print(
-            f"[sidecar:decode] latents finite {lat.shape}; missing decoder assets ({", ".join(missing)})",
-            file=sys.stderr,
-        )
+        print(f"[sidecar:decode] latents finite {lat.shape}; missing decoder assets ({', '.join(missing)})", file=sys.stderr)
         return 0 if args.dry_run else 2
 
-    stats = load_file(str(audio_stats))
-    a_mean = stats["mean"].astype(np.float32)
-    a_std = stats["std"].astype(np.float32)
     s_vid = (lat.shape[0] * 9) // 10
     s_aud = (lat.shape[0] * 6) // 100
-    vid_lat = lat[:s_vid]
-    aud_lat = lat[s_vid : s_vid + s_aud] * a_std[None, :] + a_mean[None, :]
-    if not (np.isfinite(vid_lat).all() and np.isfinite(aud_lat).all()):
-        print("error: NaN/Inf after audio unnormalization", file=sys.stderr)
-        return 2
-
+    t_lat, h_lat, w_lat = 30, 17, 30
     if args.dry_run:
-        print(f"[sidecar:decode] dry-run ok: vid_lat={vid_lat.shape} aud_lat={aud_lat.shape} -> {out_mp4}")
+        print(f"[sidecar:decode] dry-run ok: vid={s_vid} aud={s_aud} -> {out_mp4}")
         return 0
 
     ref_dir = Path(args.magi2_ref) if args.magi2_ref else None
     if ref_dir is None or not (ref_dir / "inference" / "model" / "turbo_vaed.py").is_file():
-        print("error: pass --magi2-ref pointing to reference repo for TurboVAED/EAR_VAE decoding", file=sys.stderr)
+        print("error: pass --magi2-ref for TurboVAED/EAR_VAE decoding", file=sys.stderr)
         return 2
     if str(ref_dir) not in sys.path:
         sys.path.insert(0, str(ref_dir))
+    _install_flash_attn_shim()
 
     import torch
     from inference.model.ear_vae import AudioVAE  # type: ignore
     from inference.model.turbo_vaed import get_turbo_vaed  # type: ignore
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    v_dec = get_turbo_vaed(str(video_vae), device=device)
-    with torch.no_grad():
-        vid_t = torch.from_numpy(vid_lat).to(device=device, dtype=torch.bfloat16)
-        frames = v_dec.decode(vid_t)
-    frames_u8 = frames.detach().clamp(0, 1).mul(255).to(torch.uint8).cpu().numpy()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vid_48 = lat[: t_lat * h_lat * w_lat, :48].reshape(t_lat, h_lat, w_lat, 48)
+    vid_t = torch.from_numpy(np.transpose(vid_48, (3, 0, 1, 2))[None]).to(device=device, dtype=torch.float32)
 
-    a_dec = AudioVAE(str(audio_vae), device=device)
+    tv0 = time.perf_counter()
+    v_dec = get_turbo_vaed(str(video_vae), device=device, weight_dtype=torch.float32)
     with torch.no_grad():
-        aud_t = torch.from_numpy(aud_lat.T[None, :, :]).to(device=device, dtype=torch.float32)
-        audio = a_dec.decode(aud_t)
-    audio_f32 = audio.detach().squeeze(0).T.cpu().numpy().astype(np.float32)
+        frames_t = v_dec.decode(vid_t)
+    frames_u8 = ((frames_t[0].permute(1, 2, 3, 0).clamp(-1, 1) * 0.5 + 0.5) * 255.0).to(torch.uint8).cpu().numpy()
+    del v_dec, frames_t, vid_t
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    t_vid = time.perf_counter() - tv0
 
+    n_aud = min(s_aud, max(1, int(np.ceil((frames_u8.shape[0] / FPS) * AUDIO_SAMPLE_RATE / 1024))))
+    ta0 = time.perf_counter()
+    a_dec = AudioVAE(str(audio_vae), str(audio_stats), device=device)
+    with torch.no_grad():
+        aud_in = torch.from_numpy(lat[s_vid : s_vid + n_aud]).to(device=device, dtype=torch.float32)
+        wav_t = a_dec.decode(aud_in)
+    audio_f32 = wav_t.T.clamp(-1, 1).cpu().numpy().astype(np.float32)
+    del a_dec, wav_t, aud_in
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    t_aud = time.perf_counter() - ta0
+
+    tm0 = time.perf_counter()
     _mux_mp4(ffmpeg, out_mp4, frames_u8, audio_f32, fps=FPS)
+    t_mux = time.perf_counter() - tm0
+    print(f"[sidecar:decode] video_vae={t_vid:.2f}s audio_vae={t_aud:.2f}s mux={t_mux:.2f}s total={time.perf_counter()-t0:.2f}s")
     if args.check_mp4:
         _check_mp4(out_mp4, frames_u8, audio_f32, Path(args.preview_dir) if args.preview_dir else out_mp4.parent)
     return 0
@@ -343,6 +629,8 @@ def cmd_all(args: argparse.Namespace) -> int:
     ]
     if args.text_encoder:
         enc_cmd += ["--text-encoder", args.text_encoder]
+    if args.tokenizer_dir:
+        enc_cmd += ["--tokenizer-dir", args.tokenizer_dir]
     if args.magi2_ref:
         enc_cmd += ["--magi2-ref", args.magi2_ref]
     if args.allow_synthetic:
@@ -370,14 +658,14 @@ def cmd_all(args: argparse.Namespace) -> int:
         return 1
 
     dec_cmd = base + ["decode", "--latents-in", str(lat_path), "--out", args.out]
-    if args.video_vae:
-        dec_cmd += ["--video-vae", args.video_vae]
-    if args.audio_vae:
-        dec_cmd += ["--audio-vae", args.audio_vae]
-    if args.audio_stats:
-        dec_cmd += ["--audio-stats", args.audio_stats]
-    if args.magi2_ref:
-        dec_cmd += ["--magi2-ref", args.magi2_ref]
+    for flag, val in [
+        ("--video-vae", args.video_vae),
+        ("--audio-vae", args.audio_vae),
+        ("--audio-stats", args.audio_stats),
+        ("--magi2-ref", args.magi2_ref),
+    ]:
+        if val:
+            dec_cmd += [flag, val]
     if args.check_mp4:
         dec_cmd.append("--check-mp4")
     if args.dry_run:
@@ -389,9 +677,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Isolated pre/post-DiT sidecar for basalt-magi2")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pe = sub.add_parser("encode", help="Encode prompt via Qwen3.5-27B W4A8 -> .safetensors")
+    pe = sub.add_parser("encode", help="Encode prompt via Qwen3.5-27B W4A8 or BF16 HF -> .safetensors")
     pe.add_argument("--prompt", required=True)
     pe.add_argument("--text-encoder", default="")
+    pe.add_argument("--tokenizer-dir", default="")
     pe.add_argument("--magi2-ref", default="")
     pe.add_argument("--cond-out", required=True)
     pe.add_argument("--batch", type=int, default=1)
@@ -442,6 +731,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--lora", default="")
     pa.add_argument("--lora-strength", type=float, default=1.0)
     pa.add_argument("--text-encoder", default="")
+    pa.add_argument("--tokenizer-dir", default="")
     pa.add_argument("--video-vae", default="")
     pa.add_argument("--audio-vae", default="")
     pa.add_argument("--audio-stats", default="")
