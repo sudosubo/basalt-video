@@ -40,4 +40,11 @@ if(BUILD_TESTING)
     target_include_directories(test_streaming_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
     target_link_libraries(test_streaming_bench PRIVATE basalt_streaming model_file platform ${_gpu_runtime_target})
     basalt_gpu_test(NAME magi2_streaming_bench COMMAND test_streaming_bench)
+
+    add_executable(test_layer2_moe_parity
+        tests/magi2/test_layer2_moe_parity.cpp
+    )
+    target_include_directories(test_layer2_moe_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+    target_link_libraries(test_layer2_moe_parity PRIVATE model_magi2 basalt_streaming model_file platform ${_gpu_runtime_target})
+    basalt_gpu_test(NAME magi2_layer2_moe_parity COMMAND test_layer2_moe_parity)
 endif()

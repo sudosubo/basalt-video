@@ -35,6 +35,7 @@ struct GemmArgs {
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
     float swiglu_limit;       // FLAT SWIGLU: optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit])
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
+    int swiglu7;              // FLAT SWIGLU: MAGI-2 clamped 1.702x sigmoid * (u + 1)
 };
 
 // The weight row behind B tile row sr of block rb: 128 consecutive rows, or (SWIGLU) the block's 64 gate rows and the
@@ -87,6 +88,13 @@ __device__ __forceinline__ float gelu_gate(float g, float u, float4 s) {
 // The FLAT gate/up product's activation: the GELU gate, clamped SwiGLU, or the softcapped SwiGLU
 __device__ __forceinline__ float flat_gate(const GemmArgs& a, float g, float u, float4 s, float inv_cg, float inv_cu) {
     if (a.gelu) return gelu_gate(g, u, s);
+    if (a.swiglu7) {
+        g *= s.x;
+        u *= s.y;
+        g = fminf(g, 7.0f);
+        u = fminf(fmaxf(u, -7.0f), 7.0f);
+        return __fmul_rn(__fdividef(g, 1.0f + expf(-1.702f * g)), u + 1.0f) * s.z;
+    }
     if (a.swiglu_limit > 0.0f) {
         g *= s.x;
         u *= s.y;
