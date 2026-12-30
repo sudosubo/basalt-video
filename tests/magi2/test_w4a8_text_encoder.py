@@ -49,24 +49,26 @@ def test_hadamard_and_w4a8_dequant() -> None:
 
 
 def test_conditioning_schema() -> None:
-    total, s_vid, s_aud, n_txt, mod, coords, spans = ms._build_layout_arrays(1, 17000)
-    assert total == 17000
-    assert s_vid == 15300 and s_aud == 1020 and n_txt == 680
-    assert mod.shape == (17000,) and coords.shape == (17000, 10) and spans.shape == (3,)
+    total, s_vid, s_aud, n_txt, mod, coords, spans = ms._build_layout_arrays(1, 15548)
+    assert total == 15548
+    assert s_vid == 15300 and s_aud == 202 and n_txt == 46
+    assert mod.shape == (15548,) and coords.shape == (15548, 10) and spans.shape == (3,)
     assert int((mod == 0).sum()) == s_vid and int((mod == 1).sum()) == s_aud and int((mod == 2).sum()) == n_txt
-    assert float(coords[:15300, 1].max()) == 29.0
+    assert float(coords[:15300, 0].max()) == 0.0
+    assert float(coords[15300:15502, 0].min()) == 1.0 and float(coords[15300:15502, 0].max()) == 1.0
+    assert float(coords[15502:, 0].min()) == 2.0
     assert float(coords[:15300, 2].max()) == 16.0
     assert float(coords[:15300, 3].max()) == 29.0
     with tempfile.TemporaryDirectory() as td:
         out = pathlib.Path(td) / "cond.safetensors"
         ns = ms.build_parser().parse_args([
-            "encode", "--prompt", "test", "--cond-out", str(out), "--seq-len", "17000", "--allow-synthetic",
+            "encode", "--prompt", "test", "--cond-out", str(out), "--seq-len", "15548", "--allow-synthetic",
         ])
         assert ms.cmd_encode(ns) == 0
         d = load_file(str(out))
         for k in ("latents", "coords", "modality", "hold_mask", "text", "meta_valid", "spans"):
             assert k in d, f"missing key {k}"
-        assert d["text"].shape == (680, 5120) and np.isfinite(d["text"]).all()
+        assert d["text"].shape == (46, 5120) and np.isfinite(d["text"]).all()
     print("[test_w4a8_text_encoder] conditioning schema PASS")
 
 

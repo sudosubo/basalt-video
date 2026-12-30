@@ -103,12 +103,23 @@ def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int =
 
 
 def make_hadamard(n: int, device=None, dtype=None):
-    """Return normalized n x n Sylvester-Hadamard matrix (self-inverse orthogonal)."""
+    """Return normalized n x n ConvRot regular Hadamard matrix (Kronecker power of anti-diagonal H4)."""
     import torch
 
-    h = torch.tensor([[1.0]], dtype=torch.float32, device=device)
-    while h.shape[0] < n:
-        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h4 = torch.tensor([
+        [ 1.0,  1.0,  1.0, -1.0],
+        [ 1.0,  1.0, -1.0,  1.0],
+        [ 1.0, -1.0,  1.0,  1.0],
+        [-1.0,  1.0,  1.0,  1.0],
+    ], dtype=torch.float32, device=device)
+    if n == 4:
+        h = h4
+    elif n >= 4 and (n & (n - 1)) == 0 and (int(n.bit_length() - 1) % 2 == 0):
+        h = h4
+        while h.shape[0] < n:
+            h = torch.kron(h, h4)
+    else:
+        raise ValueError(f"ConvRot regular Hadamard requires power-of-4 size, got {n}")
     h = h / (float(n) ** 0.5)
     return h.to(dtype=dtype) if dtype is not None else h
 
