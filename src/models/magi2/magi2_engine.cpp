@@ -16,6 +16,8 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace basalt::models::magi2 {
@@ -28,6 +30,51 @@ bool ck_cu(cudaError_t err, const char* what, std::string* msg) {
     if (err == cudaSuccess) return true;
     if (msg) *msg = std::string(what) + ": " + cudaGetErrorString(err);
     return false;
+}
+
+
+bool parse_chunks_full(const std::string& json_text, std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>>* out) {
+    out->clear();
+    const size_t pos = json_text.find("\"chunks\"");
+    if (pos == std::string::npos) return false;
+    size_t i = json_text.find('[', pos);
+    if (i == std::string::npos) return false;
+    ++i;
+    auto read_u64 = [&](const char* obj_s, const char* obj_e, const char* key, uint64_t* val) -> bool {
+        const std::string_view sv(obj_s, static_cast<size_t>(obj_e - obj_s));
+        const size_t kp = sv.find(key);
+        if (kp == std::string_view::npos) return false;
+        size_t cp = sv.find(':', kp);
+        if (cp == std::string_view::npos) return false;
+        ++cp;
+        while (cp < sv.size() && (sv[cp] == ' ' || sv[cp] == '\t' || sv[cp] == '\n' || sv[cp] == '\r')) ++cp;
+        uint64_t v = 0;
+        bool any = false;
+        while (cp < sv.size() && sv[cp] >= '0' && sv[cp] <= '9') {
+            v = v * 10 + static_cast<uint64_t>(sv[cp] - '0');
+            ++cp;
+            any = true;
+        }
+        if (!any) return false;
+        *val = v;
+        return true;
+    };
+    while (i < json_text.size()) {
+        while (i < json_text.size() && json_text[i] != '{' && json_text[i] != ']') ++i;
+        if (i >= json_text.size() || json_text[i] == ']') break;
+        const size_t end_obj = json_text.find('}', i);
+        if (end_obj == std::string::npos) return false;
+        uint64_t layer = 0, off = 0, aligned = 0, nbytes = 0;
+        if (!read_u64(json_text.data() + i, json_text.data() + end_obj, "\"layer\"", &layer) ||
+            !read_u64(json_text.data() + i, json_text.data() + end_obj, "\"offset\"", &off) ||
+            !read_u64(json_text.data() + i, json_text.data() + end_obj, "\"aligned_bytes\"", &aligned) ||
+            !read_u64(json_text.data() + i, json_text.data() + end_obj, "\"bytes\"", &nbytes)) {
+            return false;
+        }
+        out->emplace_back(static_cast<int>(layer), off, aligned, nbytes);
+        i = end_obj + 1;
+    }
+    return !out->empty();
 }
 
 bool read_f32_entry(const std::map<std::string, DenseIndexEntry>& idx, const std::string& pack_path,
@@ -263,22 +310,24 @@ bool Magi2Engine::init(const Magi2EngineConfig& cfg, std::string* err) {
 
     // Build MoE head chunk table
     const auto* exp_sec = mf.find("experts");
-    const auto* chunks_j = e_lay.get("chunks");
+    std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>> parsed_chunks;
+    if (!parse_chunks_full(std::string(reinterpret_cast<const char*>(e_lay_raw.data()), e_lay_raw.size()), &parsed_chunks)) {
+        if (err) *err = "failed parsing full chunks table from experts.layout";
+        shutdown();
+        return false;
+    }
     basalt::streaming::StreamerConfig scfg;
     scfg.pack_path = exp_sec->path;
     scfg.slot_bytes = head_bytes;
     scfg.io_workers = cfg.io_workers;
     std::map<int, int> layer_to_chunk_base;
-    for (size_t idx = 0; idx < chunks_j->items.size(); ++idx) {
-        const auto& item = chunks_j->items[idx];
-        const int l = static_cast<int>(item.get("layer")->i64());
+    for (size_t idx = 0; idx < parsed_chunks.size(); ++idx) {
+        const auto& [l, off, aligned, nbytes] = parsed_chunks[idx];
         if (layer_to_chunk_base.find(l) == layer_to_chunk_base.end()) {
             layer_to_chunk_base[l] = static_cast<int>(idx);
         }
         scfg.chunks.push_back(basalt::streaming::ChunkSpan{
-            exp_sec->offset + item.get("offset")->u64(),
-            item.get("aligned_bytes")->u64(),
-            item.get("bytes")->u64(),
+            exp_sec->offset + off, aligned, nbytes,
         });
     }
     if (cfg.pinned_moe_heads_override >= 0) {
