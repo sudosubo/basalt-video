@@ -45,46 +45,59 @@ def _require_exists(path: Path, label: str) -> None:
 
 
 def _build_layout_arrays(batch: int, seq_len: int, t_lat: int = 30, h_lat: int = 17, w_lat: int = 30):
+    import math
     import numpy as np
 
+    time_pos_fps = 5.0
+    audio_latent_fps = AUDIO_SAMPLE_RATE / 1024.0
+    stride = 4
     total = batch * seq_len
-    s_vid = (seq_len * 9) // 10
-    s_aud = (seq_len * 6) // 100
+    s_vid = min(t_lat * h_lat * w_lat, max(1, seq_len - 2))
+    clip_sec = (1.0 + (t_lat - 1) * stride) / FPS
+    s_aud = min(max(1, int(math.ceil(clip_sec * audio_latent_fps))), max(1, seq_len - s_vid - 1))
     n_txt = seq_len - s_vid - s_aud
+    seconds = max(clip_sec, s_aud / audio_latent_fps)
+
+    # Exact video/audio shared-clock time positions (in time_pos_fps units)
+    if t_lat == 1:
+        vid_t = np.zeros(1, dtype=np.float32)
+    else:
+        chunk = (seconds - 1.0 / FPS) / float(t_lat - 1)
+        idx_t_v = np.arange(t_lat - 1, dtype=np.float32)
+        vid_t = np.concatenate([np.zeros(1, dtype=np.float32), 1.0 / FPS + chunk * (idx_t_v + 0.5)]) * time_pos_fps
+    aud_t = (np.arange(s_aud, dtype=np.float32) + 0.5) * (seconds / float(s_aud)) * time_pos_fps
+
     modality = np.empty(total, dtype=np.uint8)
     coords = np.zeros((total, 10), dtype=np.float32)
     spans = []
     for b in range(batch):
         base = b * seq_len
-        valid = max(1, seq_len - 32)
+        valid = seq_len
         modality[base : base + s_vid] = 0
         modality[base + s_vid : base + s_vid + s_aud] = 1
         modality[base + s_vid + s_aud : base + seq_len] = 2
 
-        # Exact 3D video RoPE coordinates (t, h, w)
-        v_len = min(s_vid, t_lat * h_lat * w_lat)
-        idx_v = np.arange(v_len, dtype=np.int64)
-        tt = (idx_v // (h_lat * w_lat)).astype(np.float32)
+        # Video: grouped text_axis=0, shared clock t, (h, w) grid, meta=(T,H,W,T,H,W)
+        idx_v = np.arange(s_vid, dtype=np.int64)
+        tt = vid_t[idx_v // (h_lat * w_lat)]
         hh = ((idx_v // w_lat) % h_lat).astype(np.float32)
         ww = (idx_v % w_lat).astype(np.float32)
-        coords[base : base + v_len, 0] = tt
-        coords[base : base + v_len, 1] = tt
-        coords[base : base + v_len, 2] = hh
-        coords[base : base + v_len, 3] = ww
-        coords[base : base + v_len, 4:] = np.array(
-            [t_lat, h_lat, w_lat, t_lat, h_lat, w_lat], dtype=np.float32
-        )
-        # 1D audio positions aligned with clip span (sz=rf=1 keeps spatial ctr=0)
-        idx_a = np.arange(s_aud, dtype=np.float32)
+        coords[base : base + s_vid, 0] = 0.0
+        coords[base : base + s_vid, 1] = tt
+        coords[base : base + s_vid, 2] = hh
+        coords[base : base + s_vid, 3] = ww
+        coords[base : base + s_vid, 4:] = np.array([t_lat, h_lat, w_lat, t_lat, h_lat, w_lat], dtype=np.float32)
+
+        # Audio: grouped text_axis=1, shared clock t, h=w=0, meta=(A,1,1,A,1,1)
         a_off = base + s_vid
-        coords[a_off : a_off + s_aud, 0] = idx_a
-        coords[a_off : a_off + s_aud, 1] = idx_a * (float(t_lat) / max(1.0, float(s_aud)))
-        coords[a_off : a_off + s_aud, 4:] = 1.0
-        # Text positions (sz=rf=1 keeps spatial ctr=0)
+        coords[a_off : a_off + s_aud, 0] = 1.0
+        coords[a_off : a_off + s_aud, 1] = aud_t
+        coords[a_off : a_off + s_aud, 4:] = np.array([s_aud, 1, 1, s_aud, 1, 1], dtype=np.float32)
+
+        # Text: text_axis = 2..2+n_txt-1, zero_thw=True, meta=(n_txt,1,1,1,1,1)
         t_off = base + s_vid + s_aud
-        idx_t = np.arange(n_txt, dtype=np.float32)
-        coords[t_off : t_off + n_txt, 0] = idx_t
-        coords[t_off : t_off + n_txt, 4:] = 1.0
+        coords[t_off : t_off + n_txt, 0] = np.arange(2, 2 + n_txt, dtype=np.float32)
+        coords[t_off : t_off + n_txt, 4:] = np.array([n_txt, 1, 1, 1, 1, 1], dtype=np.float32)
         spans.extend([base, base + valid, base + seq_len])
     return total, s_vid, s_aud, n_txt, modality, coords, np.asarray(spans, dtype=np.int32)
 
@@ -564,9 +577,11 @@ def cmd_decode(args: argparse.Namespace) -> int:
         print(f"[sidecar:decode] latents finite {lat.shape}; missing decoder assets ({', '.join(missing)})", file=sys.stderr)
         return 0 if args.dry_run else 2
 
-    s_vid = (lat.shape[0] * 9) // 10
-    s_aud = (lat.shape[0] * 6) // 100
+    import math
     t_lat, h_lat, w_lat = 30, 17, 30
+    s_vid = t_lat * h_lat * w_lat
+    clip_sec = (1.0 + (t_lat - 1) * 4) / FPS
+    s_aud = min(max(1, int(math.ceil(clip_sec * (AUDIO_SAMPLE_RATE / 1024.0)))), max(1, lat.shape[0] - s_vid - 1))
     if args.dry_run:
         print(f"[sidecar:decode] dry-run ok: vid={s_vid} aud={s_aud} -> {out_mp4}")
         return 0
