@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import struct
 import sys
 import uuid
@@ -84,6 +85,96 @@ def expert_blob_bytes(d_head: int = 512, d_expert: int = 2048) -> tuple[int, int
     raw = (2 * d_expert) * gu_row + d_head * dn_row + EXPERT_TAIL_BYTES
     aligned = align_up(raw, EXPERT_BLOB_ALIGN)
     return raw, aligned
+
+
+
+def load_sha256sums(ckpt_dir: pathlib.Path) -> dict[str, str]:
+    sum_path = ckpt_dir / "SHA256SUMS"
+    if not sum_path.is_file():
+        raise FileNotFoundError(f"--prune-consumed-shards requires {sum_path} (or pass --skip-sha256)")
+    sums: dict[str, str] = {}
+    for line in sum_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            sums[parts[1].lstrip("*")] = parts[0].lower()
+    return sums
+
+
+def verify_shard_sha256(path: pathlib.Path, expected: str) -> None:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    got = h.hexdigest().lower()
+    if got != expected.lower():
+        raise RuntimeError(f"SHA256 mismatch for {path.name}: got {got}, expected {expected}")
+
+
+def check_free_space(target_dir: pathlib.Path, min_free_gib: float, label: str) -> None:
+    free_b = shutil.disk_usage(target_dir).free
+    min_b = int(min_free_gib * (1024 ** 3))
+    if free_b < min_b:
+        raise RuntimeError(
+            f"low disk space before {label}: {free_b / (1024 ** 3):.2f} GiB free < {min_free_gib:.2f} GiB guard"
+        )
+
+
+def _fsync_writer(writer) -> None:
+    for attr in ("f", "_f", "file", "_file"):
+        fh = getattr(writer, attr, None)
+        if fh is not None and hasattr(fh, "flush") and hasattr(fh, "fileno"):
+            fh.flush()
+            os.fsync(fh.fileno())
+            return
+
+
+def build_shard_last_stage(
+    sr: ShardReader, dense_plan: list[dict], moe_layers: list[int]
+) -> tuple[set[str], dict[str, tuple[int, int]]]:
+    required_shards: set[str] = set()
+    last_stage: dict[str, tuple[int, int]] = {}
+    for idx, item in enumerate(dense_plan):
+        keys = (
+            [f"{item['stem']}.weight", f"{item['stem']}.weight_scale", f"{item['stem']}.weight_scale_2"]
+            if item["kind"] == "NVFP4_PLANES"
+            else [item["name"]]
+        )
+        for k in keys:
+            sh = sr.weight_map[k]
+            required_shards.add(sh)
+            last_stage[sh] = (0, idx)
+    for l in moe_layers:
+        p = f"block.layers.{l}.mlp.moe_mlp"
+        keys = [
+            f"{p}.W_gate_up.weight", f"{p}.W_gate_up.weight_scale", f"{p}.W_gate_up.weight_scale_2",
+            f"{p}.W_down.weight", f"{p}.W_down.weight_scale", f"{p}.W_down.weight_scale_2",
+        ]
+        for k in keys:
+            sh = sr.weight_map[k]
+            required_shards.add(sh)
+            last_stage[sh] = (1, l)
+    return required_shards, last_stage
+
+
+def _prune_for_stage(
+    sr: ShardReader, stage: tuple[int, int], last_stage: dict[str, tuple[int, int]],
+    pruned: set[str], writer=None,
+) -> None:
+    victims = sorted(sh for sh, st in last_stage.items() if st == stage and sh not in pruned)
+    if not victims:
+        return
+    if writer is not None:
+        _fsync_writer(writer)
+    for sh in victims:
+        path = sr.ckpt_dir / sh
+        if path.exists():
+            path.unlink()
+            print(f"[prune] removed consumed shard {sh}")
+        sr.headers.pop(sh, None)
+        pruned.add(sh)
 
 
 class ShardReader:
@@ -187,9 +278,11 @@ def build_dense_plan(sr: ShardReader, layers: list[int], include_adapters: bool)
     return items
 
 
-def stream_dense_section(sr: ShardReader, plan: list[dict], index_out: list[dict]):
+def stream_dense_section(sr: ShardReader, plan: list[dict], index_out: list[dict], on_item=None, before_item=None):
     offset = 0
-    for item in plan:
+    for idx, item in enumerate(plan):
+        if before_item is not None:
+            before_item((0, idx), item['name'])
         if item["kind"] == "NVFP4_PLANES":
             stem = item["stem"]
             codes = sr.read_array(f"{stem}.weight", np.uint8)
@@ -216,9 +309,11 @@ def stream_dense_section(sr: ShardReader, plan: list[dict], index_out: list[dict
         if pad:
             yield b"\x00" * pad
         offset += len(payload) + pad
+        if on_item is not None:
+            on_item((0, idx))
 
 
-def stream_experts_section(sr: ShardReader, layers: list[int], layout_out: dict):
+def stream_experts_section(sr: ShardReader, layers: list[int], layout_out: dict, on_layer=None, before_layer=None):
     d_head, d_expert, n_heads, n_exp_per_head = 512, 2048, 16, 256
     raw_blob, exp_stride = expert_blob_bytes(d_head, d_expert)
     head_raw = n_exp_per_head * exp_stride
@@ -239,6 +334,8 @@ def stream_experts_section(sr: ShardReader, layers: list[int], layout_out: dict)
     for l in layers:
         if l in (0, 1, 38, 39):
             continue
+        if before_layer is not None:
+            before_layer((1, l), f'L{l}')
         p = f"block.layers.{l}.mlp.moe_mlp"
         gu_w_k = f"{p}.W_gate_up.weight"
         gu_s_k = f"{p}.W_gate_up.weight_scale"
@@ -324,6 +421,8 @@ def stream_experts_section(sr: ShardReader, layers: list[int], layout_out: dict)
             if head_pad:
                 yield b"\x00" * head_pad
             offset += head_aligned
+        if on_layer is not None:
+            on_layer((1, l))
 
 
 def verify_pack(pack_path: pathlib.Path, ckpt_dir: pathlib.Path | None = None) -> None:
@@ -408,6 +507,9 @@ def main() -> int:
     ap.add_argument("--no-adapters", action="store_true", help="Skip pre_adapter / post_adapter even if present")
     ap.add_argument("--verify", type=pathlib.Path, help="Verify an existing .basalt pack")
     ap.add_argument("--force", action="store_true", help="Overwrite existing output pack")
+    ap.add_argument("--prune-consumed-shards", action="store_true", help="Verify SHA256 upfront and unlink shards once fully consumed")
+    ap.add_argument("--skip-sha256", action="store_true", help="Skip upfront SHA256 verification when pruning (unsafe; testing only)")
+    ap.add_argument("--min-free-gib", type=float, default=15.0, help="Abort cleanly if free space on output filesystem drops below this (default 15.0 GiB)")
     args = ap.parse_args()
 
     if args.verify is not None:
@@ -420,19 +522,38 @@ def main() -> int:
     layers = parse_layers_arg(args.layers)
     sr = ShardReader(args.checkpoint)
     dense_plan = build_dense_plan(sr, layers, include_adapters=not args.no_adapters)
+    moe_layers = [l for l in layers if l not in (0, 1, 38, 39)]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    if args.prune_consumed_shards:
+        ckpt_resolved = args.checkpoint.resolve()
+        out_resolved = args.out.resolve()
+        if out_resolved == ckpt_resolved or ckpt_resolved in out_resolved.parents:
+            raise ValueError(f"--prune-consumed-shards refuses output inside source dir: {out_resolved}")
+        req_shards, last_stage = build_shard_last_stage(sr, dense_plan, moe_layers)
+        if not args.skip_sha256:
+            sums = load_sha256sums(args.checkpoint)
+            for sh in sorted(req_shards):
+                if sh not in sums:
+                    raise KeyError(f"shard {sh} missing from SHA256SUMS")
+                verify_shard_sha256(args.checkpoint / sh, sums[sh])
+            print(f"[prune] verified SHA256 for {len(req_shards)} required shards")
+    else:
+        last_stage = {}
+
+    pruned: set[str] = set()
     partial = args.out.with_name(f".{args.out.name}.{uuid.uuid4().hex}.partial")
     try:
         w = MF.ModelWriter(str(partial), exclusive=True)
+        before_cb = lambda _st, lbl: check_free_space(args.out.parent, args.min_free_gib, lbl)
+        after_cb = (lambda st: _prune_for_stage(sr, st, last_stage, pruned, w)) if args.prune_consumed_shards else None
         dense_index = []
-        w.add_chunks("dense", stream_dense_section(sr, dense_plan, dense_index))
+        w.add_chunks("dense", stream_dense_section(sr, dense_plan, dense_index, on_item=after_cb, before_item=before_cb))
         w.add_bytes("dense.index", json.dumps(dense_index, indent=2).encode("utf-8"))
 
-        moe_layers = [l for l in layers if l not in (0, 1, 38, 39)]
         experts_layout = {}
         if moe_layers:
-            w.add_chunks("experts", stream_experts_section(sr, moe_layers, experts_layout))
+            w.add_chunks("experts", stream_experts_section(sr, moe_layers, experts_layout, on_layer=after_cb, before_layer=before_cb))
             w.add_bytes("experts.layout", json.dumps(experts_layout, indent=2).encode("utf-8"))
 
         meta = {
@@ -471,7 +592,7 @@ def main() -> int:
             partial.unlink()
 
     print(f"wrote {args.out} ({args.out.stat().st_size} bytes)")
-    verify_pack(args.out, args.checkpoint)
+    verify_pack(args.out, None if args.prune_consumed_shards else args.checkpoint)
     return 0
 
 
