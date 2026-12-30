@@ -1,6 +1,8 @@
 #include "models/magi2/rope_ops.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -215,7 +217,54 @@ __global__ void __launch_bounds__(256) permute_rows_bf16_kernel(
     dst[i] = src[static_cast<size_t>(sr) * dim + d];
 }
 
+
+__device__ __forceinline__ float decode_e2m1(uint8_t nibble) {
+    constexpr float kTab[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = kTab[nibble & 7u];
+    return (nibble & 8u) ? -v : v;
+}
+
+__global__ void nvfp4_residual_kernel(const float* __restrict__ x, const uint8_t* __restrict__ codes,
+                                      const uint8_t* __restrict__ scales, const float* __restrict__ gs,
+                                      int n_tokens, int cols, float* __restrict__ x_res) {
+    const int b_global = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    const int nb_row = cols / 16;
+    const int total_groups = n_tokens * nb_row;
+    if (b_global >= total_groups) return;
+    const int r = b_global / nb_row;
+    const int b = b_global % nb_row;
+    const int ktiles = cols / 256;
+    const int tile_base = (r / 256) * ktiles;
+    const uint8_t sb = scales[(static_cast<size_t>(tile_base + b / 16) * 256 + (r % 256)) * 16 + (b & 15)];
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sb), __NV_E4M3)));
+    const float tot = sd * gs[r];
+    const uint2 cw = *reinterpret_cast<const uint2*>(codes + static_cast<size_t>(r) * (cols / 2) + 8 * b);
+    const uint32_t words[2] = {cw.x, cw.y};
+    const size_t base_idx = static_cast<size_t>(r) * cols + static_cast<size_t>(b) * 16;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t byte_val = static_cast<uint8_t>((words[j >> 2] >> (8 * (j & 3))) & 0xFFu);
+        const float q0 = decode_e2m1(byte_val & 0x0Fu) * tot;
+        const float q1 = decode_e2m1(byte_val >> 4) * tot;
+        x_res[base_idx + 2 * j] = x[base_idx + 2 * j] - q0;
+        x_res[base_idx + 2 * j + 1] = x[base_idx + 2 * j + 1] - q1;
+    }
+}
+
 }  // namespace
+
+
+void nvfp4_residual_f32(const float* d_x_f32, const void* d_act, const float* d_gs,
+                        int n_tokens, int cols, float* d_x_res_f32, void* stream) {
+    if (n_tokens <= 0 || cols <= 0) return;
+    const uint8_t* codes = static_cast<const uint8_t*>(d_act);
+    const uint8_t* scales = codes + static_cast<size_t>(n_tokens) * static_cast<size_t>(cols / 2);
+    const int total_groups = n_tokens * (cols / 16);
+    constexpr int kBlock = 256;
+    const int grid = (total_groups + kBlock - 1) / kBlock;
+    nvfp4_residual_kernel<<<grid, kBlock, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_x_f32, codes, scales, d_gs, n_tokens, cols, d_x_res_f32);
+}
 
 void rms_norm_bf16_to_f32(const uint16_t* d_x, const float* d_w, int n_tokens, int dim,
                           int num_modality, int s0, int s1, int, float eps,

@@ -44,4 +44,8 @@ void bf16_to_f32(const uint16_t* d_src, int n_elems, float* d_dst, void* stream)
 void permute_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_tokens, int dim,
                        uint16_t* d_dst, void* stream);
 
+/// Subtract dequantized NVFP4 activation (fp4_dense format) from x_f32 into x_res_f32 for 2-term W4A8.
+void nvfp4_residual_f32(const float* d_x_f32, const void* d_act, const float* d_gs,
+                        int n_tokens, int cols, float* d_x_res_f32, void* stream);
+
 }  // namespace basalt::models::magi2

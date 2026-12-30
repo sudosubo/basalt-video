@@ -3,6 +3,8 @@
 #include "models/magi2/meta.hpp"
 #include "models/magi2/mhc_ops.hpp"
 #include "models/magi2/rope_ops.hpp"
+#include "models/magi2/dit_blocks.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -393,7 +395,188 @@ bool test_rope_and_swiglu() {
 
 }  // namespace
 
-int main() {
+
+namespace {
+
+bool run_block_parity_cli(const std::string& pack_path, int layer_idx,
+                          const std::string& in_path, const std::string& out_path) {
+    basalt::core::ModelFile mf;
+    std::string err;
+    if (!mf.open(pack_path, err, true)) {
+        std::fprintf(stderr, "ModelFile open failed: %s\n", err.c_str());
+        return false;
+    }
+    const auto* dense_sec = mf.find("dense");
+    if (!dense_sec) {
+        std::fprintf(stderr, "missing dense section\n");
+        return false;
+    }
+    std::vector<uint8_t> d_idx_raw;
+    if (!mf.read("dense.index", d_idx_raw, err)) {
+        std::fprintf(stderr, "read dense.index failed: %s\n", err.c_str());
+        return false;
+    }
+    std::map<std::string, DenseIndexEntry> d_index;
+    std::string d_idx_str(reinterpret_cast<const char*>(d_idx_raw.data()), d_idx_raw.size());
+    if (!parse_dense_index(d_idx_str, &d_index, &err)) {
+        std::fprintf(stderr, "parse_dense_index failed: %s\n", err.c_str());
+        return false;
+    }
+
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) {
+        std::fprintf(stderr, "cannot open input file: %s\n", in_path.c_str());
+        return false;
+    }
+    int32_t hdr[5] = {};
+    if (!ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+        std::fprintf(stderr, "failed reading input header\n");
+        return false;
+    }
+    const int n_tokens = hdr[0];
+    const int valid_tokens = hdr[1];
+    const int mod_sizes[3] = {hdr[2], hdr[3], hdr[4]};
+    std::vector<uint16_t> h_streams(static_cast<size_t>(n_tokens) * 4 * kHiddenSize);
+    std::vector<float> h_rope(static_cast<size_t>(n_tokens) * kHeadDim);
+    std::vector<int32_t> h_perm(static_cast<size_t>(n_tokens));
+    ifs.read(reinterpret_cast<char*>(h_streams.data()), static_cast<std::streamsize>(h_streams.size() * 2));
+    ifs.read(reinterpret_cast<char*>(h_rope.data()), static_cast<std::streamsize>(h_rope.size() * 4));
+    ifs.read(reinterpret_cast<char*>(h_perm.data()), static_cast<std::streamsize>(h_perm.size() * 4));
+
+    BlasContext blas;
+    if (!blas.init(nullptr, &err)) {
+        std::fprintf(stderr, "BlasContext init failed: %s\n", err.c_str());
+        return false;
+    }
+    DitWorkspace ws;
+    if (!ws.init(n_tokens, 2048, &err)) {
+        std::fprintf(stderr, "DitWorkspace init failed: %s\n", err.c_str());
+        return false;
+    }
+    CK_CUDA(cudaMemcpy(ws.d_streams, h_streams.data(), h_streams.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(ws.d_rope, h_rope.data(), h_rope.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(ws.d_perm, h_perm.data(), h_perm.size() * 4, cudaMemcpyHostToDevice));
+
+    const bool is_dense = (layer_idx == 0 || layer_idx == 1 || layer_idx == 38 || layer_idx == 39);
+    cudaEvent_t t0, t1;
+    CK_CUDA(cudaEventCreate(&t0));
+    CK_CUDA(cudaEventCreate(&t1));
+
+    if (is_dense) {
+        std::vector<uint8_t> h_blob;
+        DenseLayerOffsets off;
+        if (!build_dense_layer_blob(d_index, dense_sec->path, dense_sec->offset, layer_idx, &h_blob, &off, &err)) {
+            std::fprintf(stderr, "build_dense_layer_blob failed: %s\n", err.c_str());
+            return false;
+        }
+        uint8_t* d_blob = nullptr;
+        CK_CUDA(cudaMalloc(&d_blob, h_blob.size()));
+        CK_CUDA(cudaMemcpy(d_blob, h_blob.data(), h_blob.size(), cudaMemcpyHostToDevice));
+        CK_CUDA(cudaEventRecord(t0));
+        if (!run_dense_layer(d_blob, off, blas, ws, n_tokens, mod_sizes, nullptr, 1, n_tokens, valid_tokens, nullptr, &err)) {
+            std::fprintf(stderr, "run_dense_layer failed: %s\n", err.c_str());
+            return false;
+        }
+        CK_CUDA(cudaEventRecord(t1));
+        CK_CUDA(cudaEventSynchronize(t1));
+        cudaFree(d_blob);
+    } else {
+        std::vector<uint8_t> e_lay_raw;
+        if (!mf.read("experts.layout", e_lay_raw, err)) {
+            std::fprintf(stderr, "read experts.layout failed: %s\n", err.c_str());
+            return false;
+        }
+        basalt::core::Json e_lay;
+        if (!basalt::core::parse_json(reinterpret_cast<const char*>(e_lay_raw.data()), e_lay_raw.size(), e_lay, err)) {
+            std::fprintf(stderr, "parse experts.layout failed: %s\n", err.c_str());
+            return false;
+        }
+        const auto* exp_sec = mf.find("experts");
+        const auto* chunks_j = e_lay.get("chunks");
+        const size_t head_bytes = static_cast<size_t>(e_lay.get("head_bytes")->u64());
+        basalt::streaming::StreamerConfig scfg;
+        scfg.pack_path = exp_sec->path;
+        scfg.slot_bytes = head_bytes;
+        scfg.pinned_prefix_chunks = 0;
+        scfg.io_workers = 8;
+        int base_slot = -1;
+        for (size_t idx = 0; idx < chunks_j->items.size(); ++idx) {
+            const auto& item = chunks_j->items[idx];
+            if (static_cast<int>(item.get("layer")->i64()) == layer_idx && base_slot < 0) {
+                base_slot = static_cast<int>(idx);
+            }
+            scfg.chunks.push_back(basalt::streaming::ChunkSpan{
+                exp_sec->offset + item.get("offset")->u64(),
+                item.get("aligned_bytes")->u64(),
+                item.get("bytes")->u64(),
+            });
+        }
+        if (base_slot < 0) {
+            std::fprintf(stderr, "MoE layer %d not found in experts.layout\n", layer_idx);
+            return false;
+        }
+        basalt::streaming::CyclicStreamer streamer;
+        if (!streamer.init(scfg, err)) {
+            std::fprintf(stderr, "CyclicStreamer init failed: %s\n", err.c_str());
+            return false;
+        }
+        MhlMoeRunner moe_runner;
+        MhlMoeConfig mcfg;
+        mcfg.two_term = true;
+        if (!moe_runner.init(mcfg, n_tokens, err)) {
+            std::fprintf(stderr, "MhlMoeRunner init failed: %s\n", err.c_str());
+            return false;
+        }
+        std::vector<uint8_t> h_blob;
+        MoeLayerOffsets off;
+        if (!build_moe_layer_blob(d_index, dense_sec->path, dense_sec->offset, layer_idx, &h_blob, &off, &err)) {
+            std::fprintf(stderr, "build_moe_layer_blob failed: %s\n", err.c_str());
+            return false;
+        }
+        uint8_t* d_blob = nullptr;
+        CK_CUDA(cudaMalloc(&d_blob, h_blob.size()));
+        CK_CUDA(cudaMemcpy(d_blob, h_blob.data(), h_blob.size(), cudaMemcpyHostToDevice));
+        CK_CUDA(cudaEventRecord(t0));
+        if (!run_moe_layer(layer_idx, d_blob, off, blas, moe_runner, streamer, base_slot,
+                           ws, n_tokens, mod_sizes, nullptr, 1, n_tokens, valid_tokens, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "run_moe_layer failed: %s\n", err.c_str());
+            return false;
+        }
+        CK_CUDA(cudaEventRecord(t1));
+        CK_CUDA(cudaEventSynchronize(t1));
+        cudaFree(d_blob);
+        moe_runner.shutdown();
+        streamer.shutdown();
+    }
+
+    float ms = 0.0f;
+    CK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+    size_t vfree = 0, vtotal = 0;
+    cudaMemGetInfo(&vfree, &vtotal);
+    std::printf("[block_parity] layer=%d n_tokens=%d elapsed=%.2f ms vram_used=%.2f MiB (ws=%.2f MiB)\n",
+                layer_idx, n_tokens, ms,
+                static_cast<double>(vtotal - vfree) / (1024.0 * 1024.0),
+                static_cast<double>(ws.allocated_bytes()) / (1024.0 * 1024.0));
+
+    CK_CUDA(cudaMemcpy(h_streams.data(), ws.d_streams, h_streams.size() * 2, cudaMemcpyDeviceToHost));
+    std::ofstream ofs(out_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(h_streams.data()), static_cast<std::streamsize>(h_streams.size() * 2));
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    ws.destroy();
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 6 && std::string(argv[1]) == "--block-parity") {
+        const std::string pack = argv[2];
+        const int layer = std::atoi(argv[3]);
+        const std::string in_bin = argv[4];
+        const std::string out_bin = argv[5];
+        return run_block_parity_cli(pack, layer, in_bin, out_bin) ? 0 : 1;
+    }
     if (!test_mhc_ops()) return 1;
     if (!test_flash_gqa_sink()) return 1;
     if (!test_rope_and_swiglu()) return 1;

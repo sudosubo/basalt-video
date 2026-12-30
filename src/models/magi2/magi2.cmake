@@ -18,6 +18,7 @@ target_link_libraries(magi2_kernels PUBLIC prefill_fp4 kernels platform warnings
 add_library(model_magi2 STATIC
     src/models/magi2/adapter.cpp
     src/models/magi2/blas_ops.cpp
+    src/models/magi2/dit_blocks.cpp
 )
 target_include_directories(model_magi2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_magi2 PUBLIC
