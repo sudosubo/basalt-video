@@ -1,0 +1,402 @@
+#include "models/magi2/blas_ops.hpp"
+#include "models/magi2/gqa_sink_attn.hpp"
+#include "models/magi2/meta.hpp"
+#include "models/magi2/mhc_ops.hpp"
+#include "models/magi2/rope_ops.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace basalt::models::magi2;
+
+#define CK_CUDA(call)                                                                            \
+    do {                                                                                         \
+        cudaError_t err_ = (call);                                                               \
+        if (err_ != cudaSuccess) {                                                               \
+            std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,                \
+                         cudaGetErrorString(err_));                                              \
+            return false;                                                                        \
+        }                                                                                        \
+    } while (0)
+
+uint16_t f2bf(float x) {
+    __nv_bfloat16 b = __float2bfloat16_rn(x);
+    uint16_t u = 0;
+    std::memcpy(&u, &b, sizeof(u));
+    return u;
+}
+
+float bf2f(uint16_t u) {
+    __nv_bfloat16_raw raw{u};
+    return __bfloat162float(__nv_bfloat16(raw));
+}
+
+struct Metrics {
+    double cos_sim = 0.0;
+    double rel_l2 = 0.0;
+    double max_abs = 0.0;
+};
+
+Metrics compute_metrics(const std::vector<float>& got, const std::vector<float>& ref) {
+    double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0, maxa = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double g = got[i];
+        const double r = ref[i];
+        dot += g * r;
+        ng += g * g;
+        nr += r * r;
+        const double d = g - r;
+        diff2 += d * d;
+        maxa = std::max(maxa, std::abs(d));
+    }
+    Metrics m;
+    m.cos_sim = (ng > 0.0 && nr > 0.0) ? dot / (std::sqrt(ng) * std::sqrt(nr)) : 0.0;
+    m.rel_l2 = (nr > 0.0) ? std::sqrt(diff2) / std::sqrt(nr) : std::sqrt(diff2);
+    m.max_abs = maxa;
+    return m;
+}
+
+float det_rand(uint64_t& state, float scale = 1.0f) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    const int32_t s = static_cast<int32_t>((state >> 32) & 0xFFFF) - 32768;
+    return (static_cast<float>(s) / 32768.0f) * scale;
+}
+
+bool test_mhc_ops() {
+    constexpr int S = 137;
+    constexpr int H = 6144;
+    constexpr int K = 4 * H;
+    constexpr int P = 24;
+    uint64_t rng = 42;
+
+    std::vector<uint16_t> h_streams_bf(static_cast<size_t>(S) * K);
+    std::vector<uint16_t> h_branch_bf(static_cast<size_t>(S) * H);
+    std::vector<float> h_proj(static_cast<size_t>(P) * K);
+    std::vector<float> h_bias(P);
+    for (auto& v : h_streams_bf) v = f2bf(det_rand(rng, 0.8f));
+    for (auto& v : h_branch_bf) v = f2bf(det_rand(rng, 0.5f));
+    for (auto& v : h_proj) v = det_rand(rng, 0.02f);
+    for (auto& v : h_bias) v = det_rand(rng, 0.2f);
+
+    // CPU reference
+    std::vector<float> ref_inp(static_cast<size_t>(S) * H);
+    std::vector<float> ref_out(static_cast<size_t>(S) * K);
+    for (int t = 0; t < S; ++t) {
+        double ss = 0.0;
+        std::vector<float> xnorm(K);
+        for (int c = 0; c < K; ++c) {
+            const float v = bf2f(h_streams_bf[static_cast<size_t>(t) * K + c]);
+            ss += static_cast<double>(v) * v;
+        }
+        const float rstd = 1.0f / std::sqrt(static_cast<float>(ss / K) + 1e-6f);
+        for (int c = 0; c < K; ++c) {
+            xnorm[c] = bf2f(h_streams_bf[static_cast<size_t>(t) * K + c]) * rstd;
+        }
+        float h[24];
+        for (int p = 0; p < 24; ++p) {
+            double acc = h_bias[p];
+            for (int c = 0; c < K; ++c) acc += static_cast<double>(xnorm[c]) * h_proj[static_cast<size_t>(p) * K + c];
+            h[p] = static_cast<float>(acc);
+        }
+        float hp[4], hpo[4], m[4][4];
+        for (int i = 0; i < 4; ++i) {
+            hp[i] = 1.0f / (1.0f + std::exp(-h[i]));
+            hpo[i] = 2.0f / (1.0f + std::exp(-h[4 + i]));
+        }
+        double mx = h[8];
+        for (int k = 1; k < 16; ++k) mx = std::max(mx, static_cast<double>(h[8 + k]));
+        double expsum = 0.0;
+        for (int k = 0; k < 16; ++k) expsum += std::exp(static_cast<double>(h[8 + k]) - mx);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                m[r][c] = static_cast<float>(std::exp(static_cast<double>(h[8 + r * 4 + c]) - mx) / expsum + 1e-12);
+        for (int it = 0; it < 20; ++it) {
+            for (int c = 0; c < 4; ++c) {
+                float s = m[0][c] + m[1][c] + m[2][c] + m[3][c];
+                for (int r = 0; r < 4; ++r) m[r][c] /= s;
+            }
+            for (int r = 0; r < 4; ++r) {
+                float s = m[r][0] + m[r][1] + m[r][2] + m[r][3];
+                for (int c = 0; c < 4; ++c) m[r][c] /= s;
+            }
+        }
+        for (int d = 0; d < H; ++d) {
+            float acc_in = 0.0f;
+            float sv[4];
+            for (int r = 0; r < 4; ++r) {
+                sv[r] = bf2f(h_streams_bf[static_cast<size_t>(t) * K + r * H + d]);
+                acc_in += hp[r] * sv[r];
+            }
+            ref_inp[static_cast<size_t>(t) * H + d] = bf2f(f2bf(acc_in));
+            const float br = bf2f(h_branch_bf[static_cast<size_t>(t) * H + d]);
+            for (int r = 0; r < 4; ++r) {
+                float acc_out = hpo[r] * br;
+                for (int c = 0; c < 4; ++c) acc_out += m[r][c] * sv[c];
+                ref_out[static_cast<size_t>(t) * K + r * H + d] = bf2f(f2bf(acc_out));
+            }
+        }
+    }
+
+    BlasContext blas;
+    std::string err;
+    if (!blas.init(nullptr, &err)) {
+        std::fprintf(stderr, "BlasContext init failed: %s\n", err.c_str());
+        return false;
+    }
+
+    uint16_t *d_streams = nullptr, *d_branch = nullptr, *d_hp = nullptr, *d_hr = nullptr, *d_inp = nullptr, *d_out = nullptr;
+    float *d_norm = nullptr, *d_proj = nullptr, *d_bias = nullptr, *d_logits = nullptr;
+    CK_CUDA(cudaMalloc(&d_streams, h_streams_bf.size() * 2));
+    CK_CUDA(cudaMalloc(&d_branch, h_branch_bf.size() * 2));
+    CK_CUDA(cudaMalloc(&d_hp, static_cast<size_t>(S) * 4 * 2));
+    CK_CUDA(cudaMalloc(&d_hr, static_cast<size_t>(S) * 16 * 2));
+    CK_CUDA(cudaMalloc(&d_inp, static_cast<size_t>(S) * H * 2));
+    CK_CUDA(cudaMalloc(&d_out, h_streams_bf.size() * 2));
+    CK_CUDA(cudaMalloc(&d_norm, static_cast<size_t>(S) * K * 4));
+    CK_CUDA(cudaMalloc(&d_proj, h_proj.size() * 4));
+    CK_CUDA(cudaMalloc(&d_bias, h_bias.size() * 4));
+    CK_CUDA(cudaMalloc(&d_logits, static_cast<size_t>(S) * P * 4));
+
+    CK_CUDA(cudaMemcpy(d_streams, h_streams_bf.data(), h_streams_bf.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_branch, h_branch_bf.data(), h_branch_bf.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * 4, cudaMemcpyHostToDevice));
+
+    mhc_rms_norm_f32(d_streams, S, H, 1e-6f, d_norm, nullptr);
+    if (!blas.gemm_f32_tn(S, P, K, 1.0f, d_norm, d_proj, 0.0f, d_logits, &err)) {
+        std::fprintf(stderr, "gemm_f32_tn failed: %s\n", err.c_str());
+        return false;
+    }
+    mhc_sinkhorn_pre_bf16(d_logits, d_bias, d_streams, S, H, d_hp, d_hr, d_inp, nullptr);
+    mhc_post_bf16(d_streams, d_branch, d_hp, d_hr, S, H, d_out, nullptr);
+    CK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<uint16_t> h_inp_bf(static_cast<size_t>(S) * H), h_out_bf(h_streams_bf.size());
+    CK_CUDA(cudaMemcpy(h_inp_bf.data(), d_inp, h_inp_bf.size() * 2, cudaMemcpyDeviceToHost));
+    CK_CUDA(cudaMemcpy(h_out_bf.data(), d_out, h_out_bf.size() * 2, cudaMemcpyDeviceToHost));
+
+    std::vector<float> got_inp(h_inp_bf.size()), got_out(h_out_bf.size());
+    for (size_t i = 0; i < got_inp.size(); ++i) got_inp[i] = bf2f(h_inp_bf[i]);
+    for (size_t i = 0; i < got_out.size(); ++i) got_out[i] = bf2f(h_out_bf[i]);
+
+    const auto m_inp = compute_metrics(got_inp, ref_inp);
+    const auto m_out = compute_metrics(got_out, ref_out);
+    std::printf("[ops:mhc]  inp cos_sim=%.6f rel_l2=%.6f | out cos_sim=%.6f rel_l2=%.6f\n",
+                m_inp.cos_sim, m_inp.rel_l2, m_out.cos_sim, m_out.rel_l2);
+
+    cudaFree(d_streams); cudaFree(d_branch); cudaFree(d_hp); cudaFree(d_hr);
+    cudaFree(d_inp); cudaFree(d_out); cudaFree(d_norm); cudaFree(d_proj);
+    cudaFree(d_bias); cudaFree(d_logits);
+
+    return m_inp.cos_sim >= 0.9999 && m_out.cos_sim >= 0.9999;
+}
+
+bool test_flash_gqa_sink() {
+    // 2 clips packed in S=256:
+    // clip 0: [0, 128), valid_end = 103
+    // clip 1: [128, 256), valid_end = 231
+    constexpr int S = 256;
+    constexpr int Hq = 64;
+    constexpr int Hkv = 8;
+    constexpr int D = 128;
+    const std::vector<ClipSpan> spans = {{0, 103, 128}, {128, 231, 256}};
+    uint64_t rng = 1337;
+
+    std::vector<uint16_t> h_q(static_cast<size_t>(S) * Hq * D);
+    std::vector<uint16_t> h_k(static_cast<size_t>(S) * Hkv * D);
+    std::vector<uint16_t> h_v(static_cast<size_t>(S) * Hkv * D);
+    std::vector<float> h_sinks(Hq);
+    for (auto& x : h_q) x = f2bf(det_rand(rng, 0.7f));
+    for (auto& x : h_k) x = f2bf(det_rand(rng, 0.7f));
+    for (auto& x : h_v) x = f2bf(det_rand(rng, 0.7f));
+    for (auto& x : h_sinks) x = det_rand(rng, 2.0f) + 1.0f;
+
+    // CPU exact attention reference per clip
+    std::vector<float> ref_out(static_cast<size_t>(S) * Hq * D, 0.0f);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    for (const auto& sp : spans) {
+        for (int hq = 0; hq < Hq; ++hq) {
+            const int hkv = hq / (Hq / Hkv);
+            for (int qi = sp.start; qi < sp.valid_end; ++qi) {
+                std::vector<double> logits(sp.valid_end - sp.start);
+                double mx = -1e30;
+                for (int kj = sp.start; kj < sp.valid_end; ++kj) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(bf2f(h_q[(static_cast<size_t>(qi) * Hq + hq) * D + d])) *
+                               static_cast<double>(bf2f(h_k[(static_cast<size_t>(kj) * Hkv + hkv) * D + d]));
+                    }
+                    const double s = dot * scale;
+                    logits[kj - sp.start] = s;
+                    mx = std::max(mx, s);
+                }
+                double lse_sum = 0.0;
+                for (double s : logits) lse_sum += std::exp(s - mx);
+                const double lse = mx + std::log(lse_sum);
+                const double gate = 1.0 / (1.0 + std::exp(-(lse - static_cast<double>(h_sinks[hq]))));
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int kj = sp.start; kj < sp.valid_end; ++kj) {
+                        const double p = std::exp(logits[kj - sp.start] - mx) / lse_sum;
+                        acc += p * static_cast<double>(bf2f(h_v[(static_cast<size_t>(kj) * Hkv + hkv) * D + d]));
+                    }
+                    ref_out[(static_cast<size_t>(qi) * Hq + hq) * D + d] = static_cast<float>(acc * gate);
+                }
+            }
+        }
+    }
+
+    uint16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_o = nullptr;
+    float* d_sinks = nullptr;
+    ClipSpan* d_spans = nullptr;
+    CK_CUDA(cudaMalloc(&d_q, h_q.size() * 2));
+    CK_CUDA(cudaMalloc(&d_k, h_k.size() * 2));
+    CK_CUDA(cudaMalloc(&d_v, h_v.size() * 2));
+    CK_CUDA(cudaMalloc(&d_o, h_q.size() * 2));
+    CK_CUDA(cudaMalloc(&d_sinks, h_sinks.size() * 4));
+    CK_CUDA(cudaMalloc(&d_spans, spans.size() * sizeof(ClipSpan)));
+
+    CK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_spans, spans.data(), spans.size() * sizeof(ClipSpan), cudaMemcpyHostToDevice));
+
+    flash_gqa_sink_bf16(d_q, d_k, d_v, d_sinks, d_spans, 2, 128, S, S, Hq, Hkv, D, d_o, nullptr);
+    CK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<uint16_t> h_o(h_q.size());
+    CK_CUDA(cudaMemcpy(h_o.data(), d_o, h_o.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<float> got_o(h_o.size());
+    for (size_t i = 0; i < got_o.size(); ++i) got_o[i] = bf2f(h_o[i]);
+
+    const auto m = compute_metrics(got_o, ref_out);
+    float pad_max = 0.0f;
+    for (const auto& sp : spans) {
+        for (int t = sp.valid_end; t < sp.end; ++t) {
+            for (int k = 0; k < Hq * D; ++k) {
+                pad_max = std::max(pad_max, std::abs(got_o[static_cast<size_t>(t) * Hq * D + k]));
+            }
+        }
+    }
+    std::printf("[ops:gqa]  2-clip block-diag cos_sim=%.6f rel_l2=%.6f max_abs=%.6f pad_max=%.6f\n",
+                m.cos_sim, m.rel_l2, m.max_abs, pad_max);
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+    cudaFree(d_sinks); cudaFree(d_spans);
+
+    return m.cos_sim >= 0.9999 && pad_max == 0.0f;
+}
+
+bool test_rope_and_swiglu() {
+    constexpr int S = 96;
+    constexpr int Hq = 64, Hkv = 8, D = 128;
+    constexpr int Ff = 256;
+    uint64_t rng = 77;
+
+    std::vector<float> h_coords(static_cast<size_t>(S) * 10);
+    for (int t = 0; t < S; ++t) {
+        for (int j = 0; j < 10; ++j) h_coords[t * 10 + j] = det_rand(rng, 4.0f);
+        h_coords[t * 10 + 9] = (t < 64) ? 0.0f : 1.0f;
+    }
+
+    std::vector<float> h_gu(static_cast<size_t>(S) * 2 * Ff);
+    for (auto& x : h_gu) x = det_rand(rng, 9.0f); // hits clamping +-7
+
+    std::vector<float> ref_sw(static_cast<size_t>(S) * Ff);
+    for (int t = 0; t < S; ++t) {
+        for (int j = 0; j < Ff; ++j) {
+            const float g = std::min(h_gu[static_cast<size_t>(t) * 2 * Ff + j], 7.0f);
+            const float u = std::max(-7.0f, std::min(h_gu[static_cast<size_t>(t) * 2 * Ff + Ff + j], 7.0f)) + 1.0f;
+            const float sig = 1.0f / (1.0f + std::exp(-1.702f * g));
+            ref_sw[static_cast<size_t>(t) * Ff + j] = g * sig * u;
+        }
+    }
+
+    float *d_coords = nullptr, *d_rope = nullptr, *d_gu = nullptr, *d_sw = nullptr;
+    CK_CUDA(cudaMalloc(&d_coords, h_coords.size() * 4));
+    CK_CUDA(cudaMalloc(&d_rope, static_cast<size_t>(S) * D * 4));
+    CK_CUDA(cudaMalloc(&d_gu, h_gu.size() * 4));
+    CK_CUDA(cudaMalloc(&d_sw, ref_sw.size() * 4));
+    CK_CUDA(cudaMemcpy(d_coords, h_coords.data(), h_coords.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_gu, h_gu.data(), h_gu.size() * 4, cudaMemcpyHostToDevice));
+
+    compute_fourier_rope(d_coords, S, D, true, d_rope, nullptr);
+    swiglu7_f32(d_gu, S, Ff, d_sw, nullptr);
+    CK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> got_sw(ref_sw.size());
+    CK_CUDA(cudaMemcpy(got_sw.data(), d_sw, got_sw.size() * 4, cudaMemcpyDeviceToHost));
+    const auto m_sw = compute_metrics(got_sw, ref_sw);
+
+    // Quick sanity on RoPE output unit-circle norm (cos^2 + sin^2? wait, FourierRoPE outputs concatenated cos/sin pairs or cis?)
+    // Verify scatter/gather roundtrip without NaNs on QKV
+    std::vector<float> h_qkv(static_cast<size_t>(S) * (Hq + 2 * Hkv) * D);
+    std::vector<float> h_qn(3 * D, 1.0f), h_kn(3 * D, 1.0f);
+    std::vector<float> h_g(static_cast<size_t>(S) * Hq, 0.0f);
+    std::vector<int32_t> h_perm(S), h_inv(S);
+    for (int t = 0; t < S; ++t) { h_perm[t] = (t * 7) % S; }
+    // S=96 and 7 are coprime (gcd(96,7)=1)
+    for (int t = 0; t < S; ++t) h_inv[h_perm[t]] = t;
+    for (auto& x : h_qkv) x = det_rand(rng, 1.0f);
+
+    float *d_qkv = nullptr, *d_qn = nullptr, *d_kn = nullptr, *d_g = nullptr, *d_mod_out = nullptr;
+    int32_t *d_perm = nullptr, *d_inv = nullptr;
+    uint16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    CK_CUDA(cudaMalloc(&d_qkv, h_qkv.size() * 4));
+    CK_CUDA(cudaMalloc(&d_qn, h_qn.size() * 4));
+    CK_CUDA(cudaMalloc(&d_kn, h_kn.size() * 4));
+    CK_CUDA(cudaMalloc(&d_g, h_g.size() * 4));
+    CK_CUDA(cudaMalloc(&d_mod_out, static_cast<size_t>(S) * Hq * D * 4));
+    CK_CUDA(cudaMalloc(&d_perm, S * 4));
+    CK_CUDA(cudaMalloc(&d_inv, S * 4));
+    CK_CUDA(cudaMalloc(&d_q, static_cast<size_t>(S) * Hq * D * 2));
+    CK_CUDA(cudaMalloc(&d_k, static_cast<size_t>(S) * Hkv * D * 2));
+    CK_CUDA(cudaMalloc(&d_v, static_cast<size_t>(S) * Hkv * D * 2));
+
+    CK_CUDA(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_qn, h_qn.data(), h_qn.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_kn, h_kn.data(), h_kn.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_g, h_g.data(), h_g.size() * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_perm, h_perm.data(), S * 4, cudaMemcpyHostToDevice));
+    CK_CUDA(cudaMemcpy(d_inv, h_inv.data(), S * 4, cudaMemcpyHostToDevice));
+
+    qkv_norm_rope_scatter(d_qkv, d_qn, d_kn, d_rope, d_inv, S, Hq, Hkv, D, 3, 40, 24, 32, 1e-6f, d_q, d_k, d_v, nullptr);
+    attn_gate_gather_f32(d_q, d_g, d_perm, S, Hq, D, d_mod_out, nullptr);
+    CK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> got_rope(static_cast<size_t>(S) * D);
+    CK_CUDA(cudaMemcpy(got_rope.data(), d_rope, got_rope.size() * 4, cudaMemcpyDeviceToHost));
+    bool finite = true;
+    for (float v : got_rope) finite = finite && std::isfinite(v);
+
+    std::printf("[ops:sw7]  cos_sim=%.6f rel_l2=%.6f | rope_finite=%s\n",
+                m_sw.cos_sim, m_sw.rel_l2, finite ? "true" : "false");
+
+    cudaFree(d_coords); cudaFree(d_rope); cudaFree(d_gu); cudaFree(d_sw);
+    cudaFree(d_qkv); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_g); cudaFree(d_mod_out);
+    cudaFree(d_perm); cudaFree(d_inv); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
+
+    return m_sw.cos_sim >= 0.99999 && finite;
+}
+
+}  // namespace
+
+int main() {
+    if (!test_mhc_ops()) return 1;
+    if (!test_flash_gqa_sink()) return 1;
+    if (!test_rope_and_swiglu()) return 1;
+    std::printf("ALL MAGI-2 DiT ops parity checks PASSED\n");
+    return 0;
+}

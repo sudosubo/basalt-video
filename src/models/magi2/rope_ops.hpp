@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::models::magi2 {
+
+/// RMSNorm over BF16 [n_tokens, dim] -> FP32 [n_tokens, dim], supporting 1 or 3 modalities.
+/// `d_sizes` is optional device [3] (or host-passed s0, s1, s2). When num_modality == 1, s0 = n_tokens.
+void rms_norm_bf16_to_f32(const uint16_t* d_x, const float* d_w, int n_tokens, int dim,
+                          int num_modality, int s0, int s1, int s2, float eps,
+                          float* d_out_f32, void* stream);
+
+/// Unscaled RMSNorm over BF16 [n_tokens, dim] -> FP32 [n_tokens, dim] (for PostAdapter).
+void rms_norm_unscaled_bf16_to_f32(const uint16_t* d_x, int n_tokens, int dim, float eps,
+                                   float* d_out_f32, void* stream);
+
+/// Compute FourierRoPE [L, 128] (FP32) from multimodal 4-axis coords [L, 10] (FP32).
+void compute_fourier_rope(const float* d_coords, int n_tokens, int head_dim, bool multimodal,
+                          float* d_rope_f32, void* stream);
+
+/// Apply per-modality q_norm + perm scatter + Fourier RoPE on QKV [S, 10240] (FP32)
+/// -> sequence-ordered Q [S, 64, 128] BF16, K [S, 8, 128] BF16, V [S, 8, 128] BF16.
+void qkv_norm_rope_scatter(const float* d_qkv_mod_f32, const float* d_q_norm_w, const float* d_k_norm_w,
+                           const float* d_rope_f32, const int32_t* d_perm,
+                           int n_tokens, int n_hq, int n_hkv, int head_dim,
+                           int num_modality, int s0, int s1, int s2, float eps,
+                           uint16_t* d_q_seq_bf16, uint16_t* d_k_seq_bf16, uint16_t* d_v_seq_bf16,
+                           void* stream);
+
+/// Permute attention output [S, 64, 128] BF16 by perm -> modality order, apply sigmoid(g [S, 64]) gate,
+/// and write [S, 8192] FP32 (ready for fp4_dense::quantize).
+void attn_gate_gather_f32(const uint16_t* d_attn_seq_bf16, const float* d_g_mod_f32,
+                          const int32_t* d_perm, int n_tokens, int n_hq, int head_dim,
+                          float* d_out_mod_f32, void* stream);
+
+/// Clamped SwiGLU7 over [S, 2 * ff] FP32 -> [S, ff] FP32.
+void swiglu7_f32(const float* d_gate_up_f32, int n_tokens, int ff, float* d_out_f32, void* stream);
+
+/// Add two FP32 [S, dim] buffers -> BF16 [S, dim] (or FP32 add).
+void add_f32_to_bf16(const float* d_a, const float* d_b, int n_elems, uint16_t* d_out_bf16, void* stream);
+void add_f32_inplace(float* d_dst, const float* d_src, int n_elems, void* stream);
+void f32_to_bf16(const float* d_src, int n_elems, uint16_t* d_dst, void* stream);
+void bf16_to_f32(const uint16_t* d_src, int n_elems, float* d_dst, void* stream);
+void permute_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_tokens, int dim,
+                       uint16_t* d_dst, void* stream);
+
+}  // namespace basalt::models::magi2

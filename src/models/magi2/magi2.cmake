@@ -1,4 +1,4 @@
-# src/models/magi2/magi2.cmake - MAGI-2 DiT model adapter, CUDA MHL-MoE kernels, and tests.
+# src/models/magi2/magi2.cmake - MAGI-2 DiT model adapter, CUDA kernels, and tests.
 
 add_library(basalt_streaming STATIC
     src/streaming/cyclic_streamer.cpp
@@ -8,14 +8,18 @@ target_link_libraries(basalt_streaming PUBLIC platform warnings ${_gpu_runtime_t
 
 add_library(magi2_kernels STATIC
     src/models/magi2/mhl_moe.cu
+    src/models/magi2/mhc_ops.cu
+    src/models/magi2/rope_ops.cu
+    src/models/magi2/gqa_sink_attn.cu
 )
 target_include_directories(magi2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(magi2_kernels PUBLIC prefill_fp4 kernels warnings ${_gpu_runtime_target})
+target_link_libraries(magi2_kernels PUBLIC prefill_fp4 kernels platform warnings ${_gpu_runtime_target})
 
 add_library(model_magi2 STATIC
     src/models/magi2/adapter.cpp
+    src/models/magi2/blas_ops.cpp
 )
-target_include_directories(model_magi2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(model_magi2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_magi2 PUBLIC
     model
     basalt_streaming
@@ -23,6 +27,7 @@ target_link_libraries(model_magi2 PUBLIC
     prefill_fp4
     kernels
     core
+    cublas_library
     ${_gpu_runtime_target}
 )
 
@@ -47,4 +52,11 @@ if(BUILD_TESTING)
     target_include_directories(test_layer2_moe_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
     target_link_libraries(test_layer2_moe_parity PRIVATE model_magi2 basalt_streaming model_file platform ${_gpu_runtime_target})
     basalt_gpu_test(NAME magi2_layer2_moe_parity COMMAND test_layer2_moe_parity)
+
+    add_executable(test_dit_blocks_parity
+        tests/magi2/test_dit_blocks_parity.cpp
+    )
+    target_include_directories(test_dit_blocks_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+    target_link_libraries(test_dit_blocks_parity PRIVATE model_magi2 basalt_streaming model_file platform ${_gpu_runtime_target})
+    basalt_gpu_test(NAME magi2_dit_ops_parity COMMAND test_dit_blocks_parity)
 endif()

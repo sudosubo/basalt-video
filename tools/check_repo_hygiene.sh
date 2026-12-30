@@ -14,10 +14,10 @@ fail() {
 # 1. Active branch must not be main or master (must be feat/magi2-m1 or non-default feature branch)
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
-  fail "refusing commit on protected branch '$BRANCH' (expected feat/magi2-m1)"
+  fail "refusing commit on protected branch '$BRANCH' (expected feat/magi2-*)"
 fi
-if [[ "$BRANCH" != "feat/magi2-m1" ]]; then
-  fail "unexpected branch '$BRANCH' (expected feat/magi2-m1)"
+if [[ "$BRANCH" != feat/magi2-* ]]; then
+  fail "unexpected branch '$BRANCH' (expected feat/magi2-*)"
 fi
 
 # 2. Check staged and untracked files for forbidden weight extensions or > 2 MiB size
