@@ -10,6 +10,7 @@ target_link_libraries(basalt_streaming PUBLIC platform warnings ${_gpu_runtime_t
 
 add_library(basalt_diffusion STATIC
     src/diffusion/lora_manager.cpp
+    src/diffusion/euler_sampler.cpp
 )
 target_include_directories(basalt_diffusion PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(basalt_diffusion PUBLIC core platform cublas_library warnings ${_gpu_runtime_target})
@@ -27,6 +28,7 @@ add_library(model_magi2 STATIC
     src/models/magi2/adapter.cpp
     src/models/magi2/blas_ops.cpp
     src/models/magi2/dit_blocks.cpp
+    src/models/magi2/magi2_engine.cpp
 )
 target_include_directories(model_magi2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_magi2 PUBLIC
@@ -40,6 +42,13 @@ target_link_libraries(model_magi2 PUBLIC
     cublas_library
     ${_gpu_runtime_target}
 )
+
+
+add_executable(basalt-magi2
+    tools/magi2_cli.cpp
+)
+target_include_directories(basalt-magi2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(basalt-magi2 PRIVATE model_magi2 basalt_diffusion basalt_streaming platform ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
     add_executable(magi2_scaffold_test
@@ -76,4 +85,11 @@ if(BUILD_TESTING)
     target_include_directories(test_lora_tier_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
     target_link_libraries(test_lora_tier_parity PRIVATE basalt_diffusion basalt_streaming model_magi2 platform ${_gpu_runtime_target})
     basalt_gpu_test(NAME magi2_lora_tier_parity COMMAND test_lora_tier_parity)
+
+    add_executable(test_euler_40layer_parity
+        tests/magi2/test_euler_40layer_parity.cpp
+    )
+    target_include_directories(test_euler_40layer_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_euler_40layer_parity PRIVATE basalt_diffusion ${_gpu_runtime_target})
+    basalt_cpu_test(NAME magi2_euler_40layer_parity COMMAND test_euler_40layer_parity)
 endif()

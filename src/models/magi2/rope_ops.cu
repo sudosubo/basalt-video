@@ -348,4 +348,110 @@ void permute_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_tokens
         d_src, d_idx, n_tokens, dim, d_dst);
 }
 
+
+namespace {
+__global__ void gather_rows_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ idx,
+                                       int n_idx, int src_ld, int cols, float* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    if (tid >= total) return;
+    const int i = static_cast<int>(tid / cols);
+    const int c = static_cast<int>(tid % cols);
+    dst[tid] = src[static_cast<size_t>(idx[i]) * src_ld + c];
+}
+
+__global__ void gather_rows_bf16_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ idx,
+                                        int n_idx, int cols, uint16_t* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    if (tid >= total) return;
+    const int i = static_cast<int>(tid / cols);
+    const int c = static_cast<int>(tid % cols);
+    dst[tid] = src[static_cast<size_t>(idx[i]) * cols + c];
+}
+
+__global__ void scatter_f32_to_bf16_kernel(const float* __restrict__ src, const int32_t* __restrict__ idx,
+                                           int n_idx, int cols, uint16_t* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    if (tid >= total) return;
+    const int i = static_cast<int>(tid / cols);
+    const int c = static_cast<int>(tid % cols);
+    dst[static_cast<size_t>(idx[i]) * cols + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[tid]));
+}
+
+__global__ void scatter_rows_bf16_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ idx,
+                                         int n_idx, int cols, uint16_t* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    if (tid >= total) return;
+    const int i = static_cast<int>(tid / cols);
+    const int c = static_cast<int>(tid % cols);
+    dst[static_cast<size_t>(idx[i]) * cols + c] = src[tid];
+}
+
+__global__ void scatter_rows_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ idx,
+                                        int n_idx, int src_ld, int dst_ld, int cols, float* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    if (tid >= total) return;
+    const int i = static_cast<int>(tid / cols);
+    const int c = static_cast<int>(tid % cols);
+    dst[static_cast<size_t>(idx[i]) * dst_ld + c] = src[static_cast<size_t>(i) * src_ld + c];
+}
+
+__global__ void overlay_time_bf16_kernel(const float* __restrict__ tm, int n_tokens, int time_dim,
+                                         int width, uint16_t* __restrict__ dst) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_tokens) * time_dim;
+    if (tid >= total) return;
+    const int t = static_cast<int>(tid / time_dim);
+    const int c = static_cast<int>(tid % time_dim);
+    dst[static_cast<size_t>(t) * width + c] = __bfloat16_as_ushort(__float2bfloat16_rn(tm[tid]));
+}
+}  // namespace
+
+void gather_rows_f32(const float* d_src, const int32_t* d_idx, int n_idx, int src_ld, int cols,
+                     float* d_dst, void* stream) {
+    if (n_idx <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    gather_rows_f32_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_src, d_idx, n_idx, src_ld, cols, d_dst);
+}
+void gather_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_idx, int cols,
+                      uint16_t* d_dst, void* stream) {
+    if (n_idx <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    gather_rows_bf16_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_src, d_idx, n_idx, cols, d_dst);
+}
+void scatter_f32_to_bf16(const float* d_src_f32, const int32_t* d_idx, int n_idx, int cols,
+                         uint16_t* d_dst_bf16, void* stream) {
+    if (n_idx <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    scatter_f32_to_bf16_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_src_f32, d_idx, n_idx, cols, d_dst_bf16);
+}
+void scatter_rows_bf16(const uint16_t* d_src_bf16, const int32_t* d_idx, int n_idx, int cols,
+                       uint16_t* d_dst_bf16, void* stream) {
+    if (n_idx <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    scatter_rows_bf16_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_src_bf16, d_idx, n_idx, cols, d_dst_bf16);
+}
+void scatter_rows_f32(const float* d_src_f32, const int32_t* d_idx, int n_idx, int src_ld, int dst_ld, int cols,
+                      float* d_dst_f32, void* stream) {
+    if (n_idx <= 0 || cols <= 0) return;
+    const size_t total = static_cast<size_t>(n_idx) * cols;
+    scatter_rows_f32_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_src_f32, d_idx, n_idx, src_ld, dst_ld, cols, d_dst_f32);
+}
+void overlay_time_bf16(const float* d_time_f32, int n_tokens, int time_dim, int width,
+                       uint16_t* d_dst_bf16, void* stream) {
+    if (n_tokens <= 0 || time_dim <= 0) return;
+    const size_t total = static_cast<size_t>(n_tokens) * time_dim;
+    overlay_time_bf16_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_time_f32, n_tokens, time_dim, width, d_dst_bf16);
+}
+
 }  // namespace basalt::models::magi2

@@ -48,4 +48,21 @@ void permute_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_tokens
 void nvfp4_residual_f32(const float* d_x_f32, const void* d_act, const float* d_gs,
                         int n_tokens, int cols, float* d_x_res_f32, void* stream);
 
+
+/// Gather rows by index: dst[i, 0..cols) = src[idx[i], 0..cols).
+void gather_rows_f32(const float* d_src, const int32_t* d_idx, int n_idx, int src_ld, int cols,
+                     float* d_dst, void* stream);
+void gather_rows_bf16(const uint16_t* d_src, const int32_t* d_idx, int n_idx, int cols,
+                      uint16_t* d_dst, void* stream);
+/// Scatter FP32 or BF16 rows by index: dst[idx[i], 0..cols) = src[i, 0..cols).
+void scatter_f32_to_bf16(const float* d_src_f32, const int32_t* d_idx, int n_idx, int cols,
+                         uint16_t* d_dst_bf16, void* stream);
+void scatter_rows_bf16(const uint16_t* d_src_bf16, const int32_t* d_idx, int n_idx, int cols,
+                       uint16_t* d_dst_bf16, void* stream);
+void scatter_rows_f32(const float* d_src_f32, const int32_t* d_idx, int n_idx, int src_ld, int dst_ld, int cols,
+                      float* d_dst_f32, void* stream);
+/// Write FP32 time_features [n_tokens, time_dim] into first `time_dim` BF16 channels of [n_tokens, width].
+void overlay_time_bf16(const float* d_time_f32, int n_tokens, int time_dim, int width,
+                       uint16_t* d_dst_bf16, void* stream);
+
 }  // namespace basalt::models::magi2
