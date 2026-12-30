@@ -65,4 +65,11 @@ void scatter_rows_f32(const float* d_src_f32, const int32_t* d_idx, int n_idx, i
 void overlay_time_bf16(const float* d_time_f32, int n_tokens, int time_dim, int width,
                        uint16_t* d_dst_bf16, void* stream);
 
+
+/// Compute BF16 diff (dst = a - b) and add (dst += delta) in-place, plus per-modality L1 delta stats.
+void sub_bf16(const uint16_t* d_a, const uint16_t* d_b, size_t n_elems, uint16_t* d_out, void* stream);
+void add_bf16_inplace(uint16_t* d_dst, const uint16_t* d_delta, size_t n_elems, void* stream);
+void l1_diff_bf16_segments(const uint16_t* d_cur, const uint16_t* d_prev,
+                           int s0, int s1, int row_elems, double* h_stats_4, void* stream);
+
 }  // namespace basalt::models::magi2

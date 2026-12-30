@@ -100,17 +100,18 @@ class DitWorkspace {
     // Per-branch scratch (shared between attn and mlp branches):
     uint16_t* d_hp = nullptr;         // [max_tokens, 4] BF16
     uint16_t* d_hr = nullptr;         // [max_tokens, 16] BF16
-    uint16_t* d_inp = nullptr;        // [max_tokens, 6144] BF16
-    uint16_t* d_branch_out = nullptr; // [max_tokens, 6144] BF16
+    uint16_t* d_branch_out = nullptr; // [max_tokens, 6144] BF16 (also aliases d_shared_spec)
 
-    // Full-sequence attention buffers / MoE split-merge buffers (aliased inside d_arena_a):
+    // Full-sequence attention / MoE / Pre-Post adapter buffers (aliased inside 49,152*S d_arena_a):
     uint16_t* d_q_seq = nullptr;      // [max_tokens, 64, 128] BF16
     uint16_t* d_k_seq = nullptr;      // [max_tokens, 8, 128] BF16
     uint16_t* d_v_seq = nullptr;      // [max_tokens, 8, 128] BF16
     uint16_t* d_attn_seq = nullptr;   // [max_tokens, 64, 128] BF16
+    uint16_t* d_inp = nullptr;        // [max_tokens, 6144] BF16 (offset 36,864*S)
+    uint16_t* d_hidden_seq = nullptr; // [max_tokens, 24576] BF16 (full 49,152*S during Pre/PostAdapter)
     float* d_x_split = nullptr;       // [max_tokens, 8192] FP32 (for MhlMoeRunner)
-    float* d_moe_out = nullptr;       // [max_tokens, 8192] FP32 (from MhlMoeRunner)
-    uint16_t* d_shared_spec = nullptr;// [max_tokens, 6144] BF16
+    float* d_moe_out = nullptr;       // [max_tokens, 8192] FP32 (in-place over d_x_split)
+    uint16_t* d_shared_spec = nullptr;// [max_tokens, 6144] BF16 (aliases d_branch_out)
 
     // Pointwise chunk arena (sized for chunk_tokens <= 4096):
     void* d_chunk_a = nullptr;        // [chunk_tokens, 32768] FP32 (536 MB at 4096) — mhc_normed, qkv_f32, gate_up_f32, etc.

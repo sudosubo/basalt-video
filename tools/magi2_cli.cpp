@@ -70,6 +70,8 @@ void print_usage(const char* prog) {
         "  --ram-budget-gib F         Host RAM cap in GiB (0 = auto avail - 8)\n"
         "  --pinned-heads N           Override pinned MoE heads (-1 = auto)\n"
         "  --bench-40layer-cyclic     Cycle L0/L1/L2 pack across 40 layers with real O_DIRECT reads\n"
+        "  --fbc                      Enable Audio-Guarded First-Block Cache\n"
+        "  --fbc-threshold F          FBC relative L1 threshold (default 0.06)\n"
         "  --profile                  Print detailed step/stage timings\n",
         prog);
 }
@@ -100,6 +102,8 @@ int main(int argc, char** argv) {
         else if (a == "--ram-budget-gib" && i + 1 < argc) cfg.ram_budget_gib = std::strtod(argv[++i], nullptr);
         else if (a == "--pinned-heads" && i + 1 < argc) cfg.pinned_moe_heads_override = std::atoi(argv[++i]);
         else if (a == "--bench-40layer-cyclic") cfg.bench_40layer_cyclic = true;
+        else if (a == "--fbc") cfg.fbc_enabled = true;
+        else if (a == "--fbc-threshold" && i + 1 < argc) cfg.fbc_threshold = std::strtof(argv[++i], nullptr);
         else if (a == "--profile") cfg.profile = true;
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
     }

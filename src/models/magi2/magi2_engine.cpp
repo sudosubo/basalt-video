@@ -184,11 +184,14 @@ bool Magi2Engine::init(const Magi2EngineConfig& cfg, std::string* err) {
     if (!blas_.init(compute_stream_, err)) { shutdown(); return false; }
 
     const int total_tokens = cfg.max_tokens * std::max(1, cfg.batch_size);
-    if (!ws_.init(total_tokens, cfg.chunk_tokens, err)) { shutdown(); return false; }
+    const int eff_chunk = (cfg.batch_size >= 3) ? std::min(cfg.chunk_tokens, 1024) : cfg.chunk_tokens;
+    cfg_.chunk_tokens = eff_chunk;
+    if (!ws_.init(total_tokens, eff_chunk, err)) { shutdown(); return false; }
 
     MhlMoeConfig mcfg;
     mcfg.two_term = true;
-    if (!moe_runner_.init(mcfg, total_tokens, merr)) {
+    const int moe_slice_tokens = std::min(total_tokens, 8500);
+    if (!moe_runner_.init(mcfg, moe_slice_tokens, merr)) {
         if (err) *err = "MhlMoeRunner init failed: " + merr;
         shutdown();
         return false;
@@ -253,7 +256,7 @@ bool Magi2Engine::init(const Magi2EngineConfig& cfg, std::string* err) {
     req.has_lora = lora_.loaded();
     req.lora_bytes = lora_.loaded() ? lora_.vram_bytes() : 0;
     req.adapters_bytes = adapter_blob.size();
-    req.workspace_bytes = ws_.allocated_bytes() + 260ULL * 1024 * 1024;
+    req.workspace_bytes = ws_.allocated_bytes() + 740ULL * 1024 * 1024;
     req.moe_head_bytes = head_bytes;
     plan_ = basalt::streaming::plan_magi2_tiers(req);
     basalt::log::info("magi2", "%s", basalt::streaming::format_tier_plan(plan_, req).c_str());
@@ -440,7 +443,8 @@ bool Magi2Engine::embed_text_once(const std::vector<float>& text_f32, std::vecto
 }
 
 bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<uint16_t>& text_emb_bf16,
-                               const float* raw_t, float* v_out_f32, Magi2StepMetrics* metrics, std::string* err) {
+                               const float* raw_t, float* v_out_f32, Magi2StepMetrics* metrics, std::string* err,
+                               int step_idx, int total_steps) {
     const int S = cond.n_tokens;
     if (S <= 0 || S > ws_.max_tokens()) {
         if (err) *err = "forward_step invalid token count";
@@ -464,7 +468,7 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
     }
 
     // Build hidden_seq [S, 24576] BF16 inside ws.d_q_seq (d_arena_a_[0..49152*S))
-    uint16_t* d_hidden_seq = ws_.d_q_seq;
+    uint16_t* d_hidden_seq = ws_.d_hidden_seq;
     cudaMemsetAsync(d_hidden_seq, 0, static_cast<size_t>(S) * 24576 * 2, cs);
 
     auto run_idx_slice = [&](const std::vector<int32_t>& idx_vec, const float* w, const float* b, int in_c) -> bool {
@@ -546,8 +550,46 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
         if (layer_ring_slot[static_cast<size_t>(l)] >= 0) { enqueue_nonexp(l); break; }
     }
 
+    const size_t stream_elems = static_cast<size_t>(S) * 4 * kHiddenSize;
+    auto gpu_sub_to_host = [&](const uint16_t* d_cur, const std::vector<uint16_t>& h_base,
+                               std::vector<uint16_t>* h_diff) {
+        h_diff->resize(stream_elems);
+        const size_t step_e = static_cast<size_t>(ws_.chunk_tokens()) * 4 * kHiddenSize;
+        uint16_t* d_tmp_b = static_cast<uint16_t*>(ws_.d_chunk_a);
+        uint16_t* d_tmp_out = d_tmp_b + step_e;
+        for (size_t off = 0; off < stream_elems; off += step_e) {
+            const size_t cnt = std::min(step_e, stream_elems - off);
+            cudaMemcpyAsync(d_tmp_b, h_base.data() + off, cnt * 2, cudaMemcpyHostToDevice, cs);
+            sub_bf16(d_cur + off, d_tmp_b, cnt, d_tmp_out, cs);
+            cudaMemcpyAsync(h_diff->data() + off, d_tmp_out, cnt * 2, cudaMemcpyDeviceToHost, cs);
+            cudaStreamSynchronize(cs);
+        }
+    };
+    auto host_add_to_gpu = [&](uint16_t* d_dst, const std::vector<uint16_t>& h_delta) {
+        const size_t step_e = static_cast<size_t>(ws_.chunk_tokens()) * 4 * kHiddenSize;
+        uint16_t* d_tmp = static_cast<uint16_t*>(ws_.d_chunk_a);
+        for (size_t off = 0; off < stream_elems; off += step_e) {
+            const size_t cnt = std::min(step_e, stream_elems - off);
+            cudaMemcpyAsync(d_tmp, h_delta.data() + off, cnt * 2, cudaMemcpyHostToDevice, cs);
+            add_bf16_inplace(d_dst + off, d_tmp, cnt, cs);
+            cudaStreamSynchronize(cs);
+        }
+    };
+
+    if (cfg_.fbc_enabled) {
+        fbc_snap_pre_.resize(stream_elems);
+        cudaMemcpyAsync(fbc_snap_pre_.data(), ws_.d_streams, stream_elems * 2, cudaMemcpyDeviceToHost, cs);
+        cudaStreamSynchronize(cs);
+        if (step_idx == 0) fbc_has_prev_ = false;
+    }
+
     const auto* lora_ptr = lora_.loaded() ? &lora_hook_ : nullptr;
     for (int l = 0; l < kNumLayers; ++l) {
+        if (cfg_.fbc_enabled && l == 2 && m.fbc_hit) {
+            if (layer_ring_slot[38] >= 0) enqueue_nonexp(38);
+            l = 37;
+            continue;
+        }
         const auto& ls = layers_[static_cast<size_t>(l)];
         const int cur_slot = layer_ring_slot[static_cast<size_t>(l)];
         const uint8_t* d_blob = ls.d_pinned;
@@ -593,6 +635,48 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
         }
         if (cur_slot >= 0) {
             cudaEventRecord(static_cast<cudaEvent_t>(ev_comp_done_[cur_slot]), cs);
+        }
+        if (cfg_.fbc_enabled && l == 1) {
+            std::vector<uint16_t> cur_l1_res;
+            gpu_sub_to_host(ws_.d_streams, fbc_snap_pre_, &cur_l1_res);
+            bool hit = false;
+            if (fbc_has_prev_ && step_idx >= 1 && step_idx + 1 < total_steps &&
+                fbc_prev_l1_res_.size() == stream_elems && fbc_cached_moe_res_.size() == stream_elems) {
+                double d_vid = 0.0, n_vid = 0.0, d_aud = 0.0, n_aud = 0.0;
+                const size_t step_tok = static_cast<size_t>(ws_.chunk_tokens());
+                const size_t row_e = 4 * kHiddenSize;
+                for (int off_t = 0; off_t < mod_sizes[0] + mod_sizes[1]; off_t += static_cast<int>(step_tok)) {
+                    const int len_t = std::min(static_cast<int>(step_tok), (mod_sizes[0] + mod_sizes[1]) - off_t);
+                    const int cur_v = std::max(0, std::min(len_t, mod_sizes[0] - off_t));
+                    const int cur_a = len_t - cur_v;
+                    uint16_t* d_c = static_cast<uint16_t*>(ws_.d_chunk_a);
+                    uint16_t* d_p = d_c + static_cast<size_t>(len_t) * row_e;
+                    cudaMemcpyAsync(d_c, cur_l1_res.data() + static_cast<size_t>(off_t) * row_e,
+                                    static_cast<size_t>(len_t) * row_e * 2, cudaMemcpyHostToDevice, cs);
+                    cudaMemcpyAsync(d_p, fbc_prev_l1_res_.data() + static_cast<size_t>(off_t) * row_e,
+                                    static_cast<size_t>(len_t) * row_e * 2, cudaMemcpyHostToDevice, cs);
+                    double st4[4] = {};
+                    l1_diff_bf16_segments(d_c, d_p, cur_v, cur_a, static_cast<int>(row_e), st4, cs);
+                    d_vid += st4[0]; n_vid += st4[1]; d_aud += st4[2]; n_aud += st4[3];
+                }
+                const double rel_vid = d_vid / std::max(1e-6, n_vid);
+                const double rel_aud = (n_aud > 0.0) ? (d_aud / std::max(1e-6, n_aud)) : 0.0;
+                hit = (rel_vid < cfg_.fbc_threshold) && (rel_aud < cfg_.fbc_threshold * 0.5);
+                basalt::log::info("magi2", "[fbc] step=%d delta_vid=%.4f delta_aud=%.4f (thresh=%.4f) -> %s",
+                                  step_idx + 1, rel_vid, rel_aud, cfg_.fbc_threshold, hit ? "HIT" : "MISS");
+            }
+            if (hit) {
+                host_add_to_gpu(ws_.d_streams, fbc_cached_moe_res_);
+                m.fbc_hit = true;
+            } else {
+                fbc_prev_l1_res_ = std::move(cur_l1_res);
+                fbc_has_prev_ = true;
+                cudaMemcpyAsync(fbc_snap_pre_.data(), ws_.d_streams, stream_elems * 2, cudaMemcpyDeviceToHost, cs);
+                cudaStreamSynchronize(cs);
+            }
+        }
+        if (cfg_.fbc_enabled && l == 37 && !m.fbc_hit) {
+            gpu_sub_to_host(ws_.d_streams, fbc_snap_pre_, &fbc_cached_moe_res_);
         }
     }
 
@@ -664,7 +748,7 @@ bool Magi2Engine::sample(Magi2Conditioning& cond, const basalt::diffusion::DualE
             }
         }
         Magi2StepMetrics sm;
-        if (!forward_step(cond, text_emb_bf16, raw_t.data(), v_pred.data(), &sm, err)) return false;
+        if (!forward_step(cond, text_emb_bf16, raw_t.data(), v_pred.data(), &sm, err, st, euler.steps)) return false;
         const float dtv = tv - vid_sched[static_cast<size_t>(st + 1)];
         const float dta = ta - aud_sched[static_cast<size_t>(st + 1)];
         basalt::diffusion::euler_step_latents(

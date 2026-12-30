@@ -217,6 +217,7 @@ struct CyclicStreamer::Impl {
                 auto& hm = host_meta[hslot];
                 if (hm.chunk_idx == chunk_idx) {
                     hm.copy_busy = false;
+                    hm.state = State::Empty;
                     hm.copy_done_ev = ok ? h2d_done[vslot] : nullptr;
                 }
                 auto& vm = vram_meta[vslot];

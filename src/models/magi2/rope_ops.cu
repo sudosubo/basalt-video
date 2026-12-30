@@ -454,4 +454,81 @@ void overlay_time_bf16(const float* d_time_f32, int n_tokens, int time_dim, int 
         d_time_f32, n_tokens, time_dim, width, d_dst_bf16);
 }
 
+
+namespace {
+__global__ void sub_bf16_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                                size_t n, uint16_t* __restrict__ out) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float fa = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{a[i]}));
+    const float fb = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{b[i]}));
+    out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(fa - fb));
+}
+
+__global__ void add_bf16_inplace_kernel(uint16_t* __restrict__ dst, const uint16_t* __restrict__ delta, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float fd = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{dst[i]}));
+    const float fl = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{delta[i]}));
+    dst[i] = __bfloat16_as_ushort(__float2bfloat16_rn(fd + fl));
+}
+
+__global__ void l1_diff_seg_kernel(const uint16_t* __restrict__ cur, const uint16_t* __restrict__ prev,
+                                     int r0, int r1, int row_elems, double* __restrict__ out_pair) {
+    __shared__ double s_d[8];
+    __shared__ double s_p[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    double ld = 0.0, lp = 0.0;
+    const size_t start = static_cast<size_t>(r0) * row_elems;
+    const size_t end = static_cast<size_t>(r1) * row_elems;
+    for (size_t i = start + static_cast<size_t>(blockIdx.x) * blockDim.x + tid; i < end;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const double fc = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{cur[i]}));
+        const double fp = __bfloat162float(__nv_bfloat16(__nv_bfloat16_raw{prev[i]}));
+        ld += fabs(fc - fp);
+        lp += fabs(fp);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        ld += __shfl_xor_sync(0xffffffffu, ld, off);
+        lp += __shfl_xor_sync(0xffffffffu, lp, off);
+    }
+    if ((tid & 31) == 0) { s_d[tid >> 5] = ld; s_p[tid >> 5] = lp; }
+    __syncthreads();
+    if (tid == 0) {
+        double sd = 0.0, sp = 0.0;
+        for (int w = 0; w < 8; ++w) { sd += s_d[w]; sp += s_p[w]; }
+        atomicAdd(&out_pair[0], sd);
+        atomicAdd(&out_pair[1], sp);
+    }
+}
+}  // namespace
+
+void sub_bf16(const uint16_t* d_a, const uint16_t* d_b, size_t n_elems, uint16_t* d_out, void* stream) {
+    if (n_elems == 0) return;
+    sub_bf16_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_a, d_b, n_elems, d_out);
+}
+void add_bf16_inplace(uint16_t* d_dst, const uint16_t* d_delta, size_t n_elems, void* stream) {
+    if (n_elems == 0) return;
+    add_bf16_inplace_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_dst, d_delta, n_elems);
+}
+void l1_diff_bf16_segments(const uint16_t* d_cur, const uint16_t* d_prev,
+                           int s0, int s1, int row_elems, double* h_stats_4, void* stream) {
+    double* d_pair = nullptr;
+    cudaMalloc(&d_pair, 4 * sizeof(double));
+    cudaMemsetAsync(d_pair, 0, 4 * sizeof(double), static_cast<cudaStream_t>(stream));
+    if (s0 > 0) {
+        l1_diff_seg_kernel<<<128, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            d_cur, d_prev, 0, s0, row_elems, d_pair);
+    }
+    if (s1 > 0) {
+        l1_diff_seg_kernel<<<64, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            d_cur, d_prev, s0, s0 + s1, row_elems, d_pair + 2);
+    }
+    cudaMemcpyAsync(h_stats_4, d_pair, 4 * sizeof(double), cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream));
+    cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    cudaFree(d_pair);
+}
+
 }  // namespace basalt::models::magi2

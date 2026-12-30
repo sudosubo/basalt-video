@@ -26,6 +26,8 @@ struct Magi2EngineConfig {
     int chunk_tokens = 2048;
     int batch_size = 1;
     bool bench_40layer_cyclic = false;
+    bool fbc_enabled = false;
+    float fbc_threshold = 0.06f;
     bool profile = false;
     int io_workers = 12;
 };
@@ -52,6 +54,7 @@ struct Magi2StepMetrics {
     double post_ms = 0.0;
     double total_ms = 0.0;
     double peak_vram_gib = 0.0;
+    bool fbc_hit = false;
 };
 
 class Magi2Engine {
@@ -71,7 +74,8 @@ class Magi2Engine {
     /// Run one 40-layer transformer forward pass: inputs x_f32 [S, 64], precomputed text_emb [n_text, 24576] BF16,
     /// raw_t [S] FP32 -> velocity prediction v_out_f32 [S, 64].
     bool forward_step(const Magi2Conditioning& cond, const std::vector<uint16_t>& text_emb_bf16,
-                      const float* raw_t, float* v_out_f32, Magi2StepMetrics* metrics, std::string* err);
+                      const float* raw_t, float* v_out_f32, Magi2StepMetrics* metrics, std::string* err,
+                      int step_idx = 0, int total_steps = 1);
 
     /// Embed text conditioning [n_text, 5120] FP32 once using text_embedder streamed through scratch arena.
     bool embed_text_once(const std::vector<float>& text_f32, std::vector<uint16_t>* out_bf16, std::string* err);
@@ -124,6 +128,10 @@ class Magi2Engine {
     std::vector<LayerSlot> layers_;
     std::vector<int> moe_head_base_;  // per logical layer 0..39: chunk base in CyclicStreamer
     LoraDeltaFn lora_hook_;
+    std::vector<uint16_t> fbc_prev_l1_res_;
+    std::vector<uint16_t> fbc_cached_moe_res_;
+    std::vector<uint16_t> fbc_snap_pre_;
+    bool fbc_has_prev_ = false;
 };
 
 /// Safetensors conditioning reader & latent writer for isolated Python sidecar.

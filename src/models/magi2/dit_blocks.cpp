@@ -304,7 +304,6 @@ void DitWorkspace::destroy() {
     free_ptr(d_spans);
     free_ptr(d_hp);
     free_ptr(d_hr);
-    free_ptr(d_inp);
     free_ptr(d_branch_out);
     free_ptr(d_arena_a_);
     free_ptr(d_chunk_a);
@@ -313,7 +312,7 @@ void DitWorkspace::destroy() {
     free_ptr(d_fp4_gs);
     free_ptr(d_chunk_bf16);
     free_ptr(d_res_f32);
-    d_q_seq = d_k_seq = d_v_seq = d_attn_seq = d_shared_spec = nullptr;
+    d_q_seq = d_k_seq = d_v_seq = d_attn_seq = d_inp = d_hidden_seq = d_shared_spec = nullptr;
     d_x_split = d_moe_out = nullptr;
     max_tokens_ = 0;
     chunk_tokens_ = 0;
@@ -344,19 +343,20 @@ bool DitWorkspace::init(int max_tokens, int chunk_tokens, std::string* err) {
     if (!alloc(&d_spans, 32 * sizeof(ClipSpan), "d_spans")) return false;
     if (!alloc(&d_hp, S * kNumStreams * sizeof(uint16_t), "d_hp")) return false;
     if (!alloc(&d_hr, S * kNumStreams * kNumStreams * sizeof(uint16_t), "d_hr")) return false;
-    if (!alloc(&d_inp, S * kHiddenSize * sizeof(uint16_t), "d_inp")) return false;
     if (!alloc(&d_branch_out, S * kHiddenSize * sizeof(uint16_t), "d_branch_out")) return false;
 
-    arena_a_bytes_ = align_up(S * 77824);
+    arena_a_bytes_ = align_up(S * 49152);
     if (!alloc(&d_arena_a_, arena_a_bytes_, "d_arena_a")) return false;
     uint8_t* a = static_cast<uint8_t*>(d_arena_a_);
+    d_hidden_seq = reinterpret_cast<uint16_t*>(a);
     d_q_seq = reinterpret_cast<uint16_t*>(a);
     d_attn_seq = reinterpret_cast<uint16_t*>(a + S * 16384);
     d_k_seq = reinterpret_cast<uint16_t*>(a + S * 32768);
     d_v_seq = reinterpret_cast<uint16_t*>(a + S * 34816);
+    d_inp = reinterpret_cast<uint16_t*>(a + S * 36864);
     d_x_split = reinterpret_cast<float*>(a);
-    d_moe_out = reinterpret_cast<float*>(a + S * 32768);
-    d_shared_spec = reinterpret_cast<uint16_t*>(a + S * 65536);
+    d_moe_out = d_x_split;
+    d_shared_spec = d_branch_out;
 
     if (!alloc(&d_chunk_a, C * 32768 * sizeof(float), "d_chunk_a")) return false;
     if (!alloc(&d_chunk_b, C * 16384 * sizeof(float), "d_chunk_b")) return false;

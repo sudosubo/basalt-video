@@ -92,4 +92,11 @@ if(BUILD_TESTING)
     target_include_directories(test_euler_40layer_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_euler_40layer_parity PRIVATE basalt_diffusion ${_gpu_runtime_target})
     basalt_cpu_test(NAME magi2_euler_40layer_parity COMMAND test_euler_40layer_parity)
+
+    add_executable(test_batch_fbc_parity
+        tests/magi2/test_batch_fbc_parity.cpp
+    )
+    target_include_directories(test_batch_fbc_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+    target_link_libraries(test_batch_fbc_parity PRIVATE model_magi2 basalt_diffusion basalt_streaming model_file platform ${_gpu_runtime_target})
+    basalt_gpu_test(NAME magi2_batch_fbc_parity COMMAND test_batch_fbc_parity)
 endif()

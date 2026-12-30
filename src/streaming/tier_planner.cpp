@@ -32,7 +32,7 @@ TierPlan plan_magi2_tiers(const TierPlanRequest& req) {
     p.ram_budget_gib = (req.ram_budget_gib > 0.0) ? req.ram_budget_gib : default_ram_gib;
 
     // 1. Priority (a): persistent essentials & peak activations first (prevent 12 GB OOM)
-    p.vram_context_bytes = 384ULL * kMiB;
+    p.vram_context_bytes = 1024ULL * kMiB;
     p.vram_adapters_bytes = req.adapters_bytes;
     p.vram_lora_bytes = req.has_lora ? req.lora_bytes : 0;
     p.vram_activations_bytes = req.workspace_bytes;

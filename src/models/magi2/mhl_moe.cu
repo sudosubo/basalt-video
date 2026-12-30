@@ -289,10 +289,22 @@ void MhlMoeRunner::shutdown() {
 bool MhlMoeRunner::run_head(int head_idx, int n_tokens, const float* d_x, const float* d_router_w,
                             const float* d_router_bias, const uint8_t* d_head_blobs, float* d_out, void* stream,
                             std::string& err) {
-    if (!impl_->initialized || n_tokens <= 0 || n_tokens > impl_->max_tokens ||
-        head_idx < 0 || head_idx >= impl_->cfg.num_heads) {
+    if (!impl_->initialized || n_tokens <= 0 || head_idx < 0 || head_idx >= impl_->cfg.num_heads) {
         err = "MhlMoeRunner::run_head: invalid arguments";
         return false;
+    }
+    const int x_ld_full = impl_->cfg.num_heads * impl_->cfg.d_head;
+    if (n_tokens > impl_->max_tokens) {
+        for (int tok0 = 0; tok0 < n_tokens; tok0 += impl_->max_tokens) {
+            const int slice_n = std::min(impl_->max_tokens, n_tokens - tok0);
+            if (!run_head(head_idx, slice_n,
+                          d_x + static_cast<size_t>(tok0) * x_ld_full,
+                          d_router_w, d_router_bias, d_head_blobs,
+                          d_out + static_cast<size_t>(tok0) * x_ld_full, stream, err)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);

@@ -138,34 +138,33 @@ __global__ void __launch_bounds__(kMhcThreads) mhc_post_kernel(
     const uint16_t* __restrict__ s_in, const uint16_t* __restrict__ branch_out,
     const uint16_t* __restrict__ h_post, const uint16_t* __restrict__ h_res,
     int n_tokens, int hidden, uint16_t* __restrict__ s_out) {
-    const int s = static_cast<int>(blockIdx.y);
-    if (s >= n_tokens) return;
     const int d = (static_cast<int>(blockIdx.x) * kMhcThreads + static_cast<int>(threadIdx.x)) * 2;
     if (d + 1 >= hidden) return;
-
-    float hp[4];
-    float hr[4][4];
-    for (int i = 0; i < 4; ++i) {
-        hp[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(h_post + static_cast<size_t>(s) * 4 + i));
-        for (int j = 0; j < 4; ++j) {
-            hr[i][j] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
-                h_res + static_cast<size_t>(s) * 16 + i * 4 + j));
+    for (int s = static_cast<int>(blockIdx.y); s < n_tokens; s += static_cast<int>(gridDim.y)) {
+        float hp[4];
+        float hr[4][4];
+        for (int i = 0; i < 4; ++i) {
+            hp[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(h_post + static_cast<size_t>(s) * 4 + i));
+            for (int j = 0; j < 4; ++j) {
+                hr[i][j] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+                    h_res + static_cast<size_t>(s) * 16 + i * 4 + j));
+            }
         }
-    }
 
-    const uint16_t* st = s_in + static_cast<size_t>(s) * 4 * hidden + d;
-    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
-        branch_out + static_cast<size_t>(s) * hidden + d));
-    float2 sv[4];
-    for (int j = 0; j < 4; ++j) {
-        sv[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(st + j * hidden));
-    }
-    uint16_t* dst = s_out + static_cast<size_t>(s) * 4 * hidden + d;
-    for (int i = 0; i < 4; ++i) {
-        const float y0 = hr[i][0] * sv[0].x + hr[i][1] * sv[1].x + hr[i][2] * sv[2].x + hr[i][3] * sv[3].x + hp[i] * f.x;
-        const float y1 = hr[i][0] * sv[0].y + hr[i][1] * sv[1].y + hr[i][2] * sv[2].y + hr[i][3] * sv[3].y + hp[i] * f.y;
-        const __nv_bfloat162 out2 = __floats2bfloat162_rn(y0, y1);
-        *reinterpret_cast<uint32_t*>(dst + i * hidden) = *reinterpret_cast<const uint32_t*>(&out2);
+        const uint16_t* st = s_in + static_cast<size_t>(s) * 4 * hidden + d;
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
+            branch_out + static_cast<size_t>(s) * hidden + d));
+        float2 sv[4];
+        for (int j = 0; j < 4; ++j) {
+            sv[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(st + j * hidden));
+        }
+        uint16_t* dst = s_out + static_cast<size_t>(s) * 4 * hidden + d;
+        for (int i = 0; i < 4; ++i) {
+            const float y0 = hr[i][0] * sv[0].x + hr[i][1] * sv[1].x + hr[i][2] * sv[2].x + hr[i][3] * sv[3].x + hp[i] * f.x;
+            const float y1 = hr[i][0] * sv[0].y + hr[i][1] * sv[1].y + hr[i][2] * sv[2].y + hr[i][3] * sv[3].y + hp[i] * f.y;
+            const __nv_bfloat162 out2 = __floats2bfloat162_rn(y0, y1);
+            *reinterpret_cast<uint32_t*>(dst + i * hidden) = *reinterpret_cast<const uint32_t*>(&out2);
+        }
     }
 }
 
@@ -191,8 +190,8 @@ void mhc_post_bf16(const uint16_t* d_streams_in, const uint16_t* d_branch_out,
                    const uint16_t* d_h_post, const uint16_t* d_h_res,
                    int n_tokens, int hidden, uint16_t* d_streams_out, void* stream) {
     if (n_tokens <= 0) return;
-    const dim3 grid(static_cast<unsigned>((hidden / 2 + kMhcThreads - 1) / kMhcThreads),
-                    static_cast<unsigned>(n_tokens));
+    const unsigned grid_y = static_cast<unsigned>(n_tokens < 65535 ? n_tokens : 65535);
+    const dim3 grid(static_cast<unsigned>((hidden / 2 + kMhcThreads - 1) / kMhcThreads), grid_y);
     mhc_post_kernel<<<grid, kMhcThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         d_streams_in, d_branch_out, d_h_post, d_h_res, n_tokens, hidden, d_streams_out);
 }
