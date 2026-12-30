@@ -28,6 +28,7 @@ struct Magi2EngineConfig {
     bool bench_40layer_cyclic = false;
     bool fbc_enabled = false;
     float fbc_threshold = 0.06f;
+    int dense_terms = 3;
     bool profile = false;
     int io_workers = 12;
 };

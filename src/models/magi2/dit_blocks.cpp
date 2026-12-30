@@ -208,7 +208,7 @@ bool run_attention_common(int layer_idx, const uint8_t* blob,
                           int num_modality, const BlasContext& blas, DitWorkspace& ws,
                           int n_tokens, const int mod_sizes[3],
                           const ClipSpan* d_spans, int n_clips, int max_clip_len, int single_valid_tokens,
-                          const LoraDeltaFn* lora_fn, void* stream, std::string* err) {
+                          const LoraDeltaFn* lora_fn, void* stream, std::string* err, int dense_terms = 3) {
     const float* d_pre_w = ptr_at<float>(blob, pre_norm_off);
     const float* d_qn_w = ptr_at<float>(blob, q_norm_off);
     const float* d_kn_w = ptr_at<float>(blob, k_norm_off);
@@ -232,7 +232,7 @@ bool run_attention_common(int layer_idx, const uint8_t* blob,
             const int cur = row + off;
             rms_norm_bf16_to_f32(ws.d_inp + static_cast<size_t>(cur) * kHiddenSize,
                                  pw, len, kHiddenSize, 1, len, 0, 0, 1e-6f, d_xnorm, stream);
-            product_w4a8(w_qkv, d_qkv_scale, 10240, kHiddenSize, d_xnorm, len, d_qkv_chunk, 10240, false, ws, stream);
+            product_w4a8(w_qkv, d_qkv_scale, 10240, kHiddenSize, d_xnorm, len, d_qkv_chunk, 10240, false, ws, stream, dense_terms <= 2);
             if (lora_fn && *lora_fn) {
                 f32_to_bf16(d_xnorm, len * kHiddenSize, ws.d_chunk_bf16, stream);
                 if (!(*lora_fn)(layer_idx, 0, ws.d_chunk_bf16, len, 10240, kHiddenSize, d_qkv_chunk, err)) {
@@ -272,7 +272,7 @@ bool run_attention_common(int layer_idx, const uint8_t* blob,
                 return false;
             }
             attn_gate_gather_f32(ws.d_attn_seq, d_g2, ws.d_perm + cur, len, kNumHeadsQ, kHeadDim, d_mod_out, stream);
-            product_w4a8(w_proj, d_proj_scale, kHiddenSize, kSplitMergeSize, d_mod_out, len, d_proj_out, kHiddenSize, false, ws, stream);
+            product_w4a8(w_proj, d_proj_scale, kHiddenSize, kSplitMergeSize, d_mod_out, len, d_proj_out, kHiddenSize, false, ws, stream, dense_terms <= 2);
             if (lora_fn && *lora_fn) {
                 f32_to_bf16(d_mod_out, len * kSplitMergeSize, ws.d_chunk_bf16, stream);
                 if (!(*lora_fn)(layer_idx, 1, ws.d_chunk_bf16, len, kHiddenSize, kSplitMergeSize, d_proj_out, err)) {
@@ -570,7 +570,7 @@ bool build_moe_layer_blob(const std::map<std::string, DenseIndexEntry>& index, c
 bool run_dense_layer(const uint8_t* blob, const DenseLayerOffsets& off,
                      const BlasContext& blas, DitWorkspace& ws,
                      int n_tokens, const int mod_sizes[3], const ClipSpan* d_spans, int n_clips,
-                     int max_clip_len, int single_valid_tokens, void* stream, std::string* err) {
+                     int max_clip_len, int single_valid_tokens, void* stream, std::string* err, int dense_terms) {
     const float* d_scales = ptr_at<float>(blob, off.scales_off);
 
     // 1. Attention mHC pre -> Attention -> Attention mHC post
@@ -580,7 +580,7 @@ bool run_dense_layer(const uint8_t* blob, const DenseLayerOffsets& off,
     if (!run_attention_common(0, blob, off.attn_pre_norm, off.attn_q_norm, off.attn_k_norm,
                               off.attn_sinks, off.attn_linear_g, off.attn_qkv, &d_scales[0],
                               off.attn_proj, &d_scales[1], 3, blas, ws, n_tokens, mod_sizes,
-                              d_spans, n_clips, max_clip_len, single_valid_tokens, nullptr, stream, err)) {
+                              d_spans, n_clips, max_clip_len, single_valid_tokens, nullptr, stream, err, dense_terms)) {
         return false;
     }
     mhc_post_bf16(ws.d_streams, ws.d_branch_out, ws.d_hp, ws.d_hr, n_tokens, kHiddenSize, ws.d_streams, stream);
@@ -605,9 +605,9 @@ bool run_dense_layer(const uint8_t* blob, const DenseLayerOffsets& off,
             const int cur = row + off_tok;
             rms_norm_bf16_to_f32(ws.d_inp + static_cast<size_t>(cur) * kHiddenSize,
                                  pw, len, kHiddenSize, 1, len, 0, 0, 1e-6f, d_xnorm, stream);
-            product_w4a8(w_gu, &d_scales[2], 2 * kIntermediateSize, kHiddenSize, d_xnorm, len, d_gu, 2 * kIntermediateSize, false, ws, stream);
+            product_w4a8(w_gu, &d_scales[2], 2 * kIntermediateSize, kHiddenSize, d_xnorm, len, d_gu, 2 * kIntermediateSize, false, ws, stream, dense_terms <= 2);
             swiglu7_f32(d_gu, len, kIntermediateSize, d_sw, stream);
-            product_w4a8(w_dn, &d_scales[3], kHiddenSize, kIntermediateSize, d_sw, len, d_dn, kHiddenSize, false, ws, stream);
+            product_w4a8(w_dn, &d_scales[3], kHiddenSize, kIntermediateSize, d_sw, len, d_dn, kHiddenSize, false, ws, stream, dense_terms <= 2);
             f32_to_bf16(d_dn, len * kHiddenSize, ws.d_branch_out + static_cast<size_t>(cur) * kHiddenSize, stream);
         }
         row += seg_len;
@@ -623,7 +623,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
                    DitWorkspace& ws, int n_tokens, const int mod_sizes[3],
                    const ClipSpan* d_spans, int n_clips, int max_clip_len, int single_valid_tokens,
                    const LoraDeltaFn* lora_fn, void* stream, std::string* err,
-                   int next_layer_head0) {
+                   int next_layer_head0, int dense_terms) {
     const float* d_scales = ptr_at<float>(blob, off.scales_off);
 
     // 1. Attention mHC pre -> Attention (with optional LoRA on qkv/proj) -> Attention mHC post
@@ -635,7 +635,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
     if (!run_attention_common(layer_idx, blob, off.attn_pre_norm, off.attn_q_norm, off.attn_k_norm,
                               off.attn_sinks, off.attn_linear_g, qkv_arr, &d_scales[0],
                               proj_arr, &d_scales[1], 1, blas, ws, n_tokens, mod_sizes,
-                              d_spans, n_clips, max_clip_len, single_valid_tokens, lora_fn, stream, err)) {
+                              d_spans, n_clips, max_clip_len, single_valid_tokens, lora_fn, stream, err, dense_terms)) {
         return false;
     }
     mhc_post_bf16(ws.d_streams, ws.d_branch_out, ws.d_hp, ws.d_hr, n_tokens, kHiddenSize, ws.d_streams, stream);
@@ -671,7 +671,7 @@ bool run_moe_layer(int layer_idx, const uint8_t* blob, const MoeLayerOffsets& of
                                  pw, len, kHiddenSize, 1, len, 0, 0, 1e-6f, d_xnorm, stream);
             // split_linear -> d_x_split FP32 (2-term W4A8)
             product_w4a8(w_split, &d_scales[2], kSplitMergeSize, kHiddenSize, d_xnorm, len,
-                         ws.d_x_split + static_cast<size_t>(cur) * kSplitMergeSize, kSplitMergeSize, false, ws, stream);
+                         ws.d_x_split + static_cast<size_t>(cur) * kSplitMergeSize, kSplitMergeSize, false, ws, stream, dense_terms <= 2);
 
             // shared expert (+ optional LoRA)
             product_w4a8(w_sgu, &d_scales[4], 2 * kMoeExpertFf, kHiddenSize, d_xnorm, len,

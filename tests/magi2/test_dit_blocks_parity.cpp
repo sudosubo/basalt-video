@@ -569,6 +569,28 @@ bool run_block_parity_cli(const std::string& pack_path, int layer_idx,
 
 }  // namespace
 
+bool test_grid_limit_70k() {
+    constexpr int kN = 70000;
+    constexpr int kH = 64;
+    uint16_t *d_si = nullptr, *d_br = nullptr, *d_hp = nullptr, *d_hr = nullptr, *d_so = nullptr;
+    if (cudaMalloc(&d_si, static_cast<size_t>(kN) * 4 * kH * 2) != cudaSuccess ||
+        cudaMalloc(&d_br, static_cast<size_t>(kN) * kH * 2) != cudaSuccess ||
+        cudaMalloc(&d_hp, static_cast<size_t>(kN) * 4 * 2) != cudaSuccess ||
+        cudaMalloc(&d_hr, static_cast<size_t>(kN) * 16 * 2) != cudaSuccess ||
+        cudaMalloc(&d_so, static_cast<size_t>(kN) * 4 * kH * 2) != cudaSuccess) {
+        return false;
+    }
+    cudaMemset(d_si, 0, static_cast<size_t>(kN) * 4 * kH * 2);
+    cudaMemset(d_br, 0, static_cast<size_t>(kN) * kH * 2);
+    cudaMemset(d_hp, 0, static_cast<size_t>(kN) * 4 * 2);
+    cudaMemset(d_hr, 0, static_cast<size_t>(kN) * 16 * 2);
+    mhc_post_bf16(d_si, d_br, d_hp, d_hr, kN, kH, d_so, nullptr);
+    const cudaError_t ce = cudaDeviceSynchronize();
+    cudaFree(d_si); cudaFree(d_br); cudaFree(d_hp); cudaFree(d_hr); cudaFree(d_so);
+    std::printf("[ops:grid70k] mhc_post_bf16 n_tokens=%d status=%s\n", kN, cudaGetErrorString(ce));
+    return ce == cudaSuccess;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 6 && std::string(argv[1]) == "--block-parity") {
         const std::string pack = argv[2];
@@ -580,6 +602,7 @@ int main(int argc, char** argv) {
     if (!test_mhc_ops()) return 1;
     if (!test_flash_gqa_sink()) return 1;
     if (!test_rope_and_swiglu()) return 1;
+    if (!test_grid_limit_70k()) return 1;
     std::printf("ALL MAGI-2 DiT ops parity checks PASSED\n");
     return 0;
 }

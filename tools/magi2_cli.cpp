@@ -2,6 +2,7 @@
 #include "models/magi2/magi2_engine.hpp"
 #include "models/magi2/meta.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-40layer-cyclic") cfg.bench_40layer_cyclic = true;
         else if (a == "--fbc") cfg.fbc_enabled = true;
         else if (a == "--fbc-threshold" && i + 1 < argc) cfg.fbc_threshold = std::strtof(argv[++i], nullptr);
+        else if (a == "--dense-terms" && i + 1 < argc) cfg.dense_terms = std::clamp(std::atoi(argv[++i]), 2, 3);
         else if (a == "--profile") cfg.profile = true;
         else if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
     }

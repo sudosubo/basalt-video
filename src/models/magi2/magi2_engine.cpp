@@ -612,7 +612,7 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
         const auto tl0 = basalt::platform::now_us();
         if (ls.is_dense) {
             if (!run_dense_layer(d_blob, ls.dense_off, blas_, ws_, S, mod_sizes, d_sp, n_clips,
-                                 max_clip_len, cond.valid_tokens, cs, err)) {
+                                 max_clip_len, cond.valid_tokens, cs, err, cfg_.dense_terms)) {
                 return false;
             }
             cudaStreamSynchronize(cs);
@@ -624,7 +624,7 @@ bool Magi2Engine::forward_step(const Magi2Conditioning& cond, const std::vector<
             streamer_.reset_stats();
             if (!run_moe_layer(l, d_blob, ls.moe_off, blas_, moe_runner_, streamer_, moe_head_base_[l],
                                ws_, S, mod_sizes, d_sp, n_clips, max_clip_len, cond.valid_tokens,
-                               lora_ptr, cs, err, next_head0)) {
+                               lora_ptr, cs, err, next_head0, cfg_.dense_terms)) {
                 return false;
             }
             cudaStreamSynchronize(cs);

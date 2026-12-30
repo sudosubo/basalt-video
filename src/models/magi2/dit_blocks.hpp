@@ -146,7 +146,7 @@ bool build_moe_layer_blob(const std::map<std::string, DenseIndexEntry>& index, c
 bool run_dense_layer(const uint8_t* d_layer_blob, const DenseLayerOffsets& off,
                      const BlasContext& blas, DitWorkspace& ws,
                      int n_tokens, const int mod_sizes[3], const ClipSpan* d_spans, int n_clips,
-                     int max_clip_len, int single_valid_tokens, void* stream, std::string* err);
+                     int max_clip_len, int single_valid_tokens, void* stream, std::string* err, int dense_terms = 3);
 
 /// Execute one MoE layer (L2..L37) in-place on ws.d_streams, streaming routed experts via MhlMoeRunner.
 bool run_moe_layer(int layer_idx, const uint8_t* d_layer_blob, const MoeLayerOffsets& off,
@@ -155,6 +155,6 @@ bool run_moe_layer(int layer_idx, const uint8_t* d_layer_blob, const MoeLayerOff
                    DitWorkspace& ws, int n_tokens, const int mod_sizes[3],
                    const ClipSpan* d_spans, int n_clips, int max_clip_len, int single_valid_tokens,
                    const LoraDeltaFn* lora_fn, void* stream, std::string* err,
-                   int next_layer_head0 = -1);
+                   int next_layer_head0 = -1, int dense_terms = 3);
 
 }  // namespace basalt::models::magi2
